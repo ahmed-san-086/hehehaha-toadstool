@@ -15,7 +15,7 @@ import hashlib
 import logging
 import os
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified
@@ -26,13 +26,15 @@ from pyrogram.types import (
     Message,
 )
 
-from cantarella.batch_runtime import BatchCoordinator
 from cantarella.session_vault import (
     decode_stored_session,
     encode_session_for_storage,
     vault_configured,
 )
 from database.db_reliability import ping_db_ms, record_audit
+
+if TYPE_CHECKING:
+    from cantarella.batch_runtime import BatchCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +246,12 @@ async def _safe_edit(
 
 def safe_ui(func: Callable) -> Callable:
     @functools.wraps(func)
-    async def wrapper(client: Client, event: Message | CallbackQuery, *args: Any, **kwargs: Any) -> Any:
+    async def wrapper(
+        client: Client,
+        event: Message | CallbackQuery,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         try:
             return await func(client, event, *args, **kwargs)
         except MessageNotModified:
@@ -392,7 +399,11 @@ def _render_home(
     slots_used = len(getattr(coordinator, "slots", {}))
 
     vault_badge = "VAULT: ENC" if (enc_on and vault_ok) else ("STD" if has_sess else "OFFLINE")
-    quota_line = f"{used}/∞ (unlimited)" if is_pro else f"{_sub_bar(used, free_limit, style='rail')} · daily saves"
+    quota_line = (
+        f"{used}/∞ (unlimited)"
+        if is_pro
+        else f"{_sub_bar(used, free_limit, style='rail')} · daily saves"
+    )
     url_s = "ON" if doc.get("strip_links", True) else "OFF"
     id_s = "ON" if doc.get("strip_handles", True) else "OFF"
     thumb_s = _scrub(doc.get("thumb_mode", "Default"), "Default", 10)
@@ -423,7 +434,10 @@ def _render_home(
     return text, InlineKeyboardMarkup(rows)
 
 
-def _render_session(doc: dict | None, armed: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+def _render_session(
+    doc: dict | None,
+    armed: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     raw_sess = doc.get("session")
     enc_pref = bool(doc.get("encrypt_session", False))
@@ -515,11 +529,19 @@ def _render_settings(doc: dict | None) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(rows)
 
 
-def _render_plan(doc: dict | None, free_limit: int, max_batch: int) -> tuple[str, InlineKeyboardMarkup]:
+def _render_plan(
+    doc: dict | None,
+    free_limit: int,
+    max_batch: int,
+) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     is_pro = bool(doc.get("is_premium", False))
     used = _safe_int(doc.get("daily_used", 0), 0)
-    expiry = _scrub(doc.get("premium_expiry") or ("Active" if is_pro else "Free Tier"), "Free Tier", 32)
+    expiry = _scrub(
+        doc.get("premium_expiry") or ("Active" if is_pro else "Free Tier"),
+        "Free Tier",
+        32,
+    )
     remaining = max(0, free_limit - used)
 
     if is_pro:
@@ -592,10 +614,13 @@ async def _render_ops(
     if mode == "audit" and audit_col is not None:
         try:
             entries = [d async for d in audit_col.find().sort("_id", -1).limit(6)]
-            lines = "\n".join(
-                f"  • `{_scrub(e.get('action'), 'event', 16)}` · actor `{_scrub(e.get('actor_id'), '0', 12)}` · target `{_scrub(e.get('target_id') or '-', '0', 12)}`"
-                for e in entries
-            ) or "  • `No recent audit events`"
+            lines = (
+                "\n".join(
+                    f"  • `{_scrub(e.get('action'), 'event', 16)}` · actor `{_scrub(e.get('actor_id'), '0', 12)}` · target `{_scrub(e.get('target_id') or '-', '0', 12)}`"
+                    for e in entries
+                )
+                or "  • `No recent audit events`"
+            )
         except Exception:
             lines = "  • `Unable to read audit log`"
         text = (

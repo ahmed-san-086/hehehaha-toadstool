@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
+import shutil
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -19,11 +21,32 @@ from typing import Any, Awaitable, Callable
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import Message
 
-from cantarella.ui_router import render_transfer_progress
-
 logger = logging.getLogger(__name__)
 
 CheckpointCallback = Callable[[int, int, str], Awaitable[None] | None]
+
+
+def purge_orphan_downloads(root: str = "downloads") -> int:
+    """Remove leftover files/directories from previous runs at startup."""
+    if not root or not os.path.isdir(root):
+        return 0
+    removed = 0
+    try:
+        entries = os.listdir(root)
+    except Exception:
+        return 0
+
+    for name in entries:
+        path = os.path.join(root, name)
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+            removed += 1
+        except Exception as exc:
+            logger.debug("orphan purge skipped %s: %s", path, exc)
+    return removed
 
 
 @dataclass
@@ -88,12 +111,20 @@ class BatchCoordinator:
     def release(self, user_id: int) -> None:
         self.slots.pop(int(user_id), None)
 
-    def sweep_stale(self, now: float | None = None) -> tuple[list[int], list[SlotLease]]:
+    def sweep_stale(
+        self,
+        now: float | None = None,
+        max_age_sec: float | None = None,
+    ) -> tuple[list[int], list[SlotLease]]:
         ts = time.monotonic() if now is None else now
         cleared: list[int] = []
         aged: list[SlotLease] = []
         for uid, lease in list(self.slots.items()):
-            if lease.expires_at <= ts:
+            expired_by_ttl = lease.expires_at <= ts
+            expired_by_age = (
+                max_age_sec is not None and (ts - lease.acquired_at) >= float(max_age_sec)
+            )
+            if expired_by_ttl or expired_by_age:
                 cleared.append(uid)
                 aged.append(lease)
                 self.slots.pop(uid, None)
@@ -147,7 +178,6 @@ class BatchProgressThrottler:
         self.last_digest = ""
         self._lock = asyncio.Lock()
 
-        # Live telemetry counters
         self.ok_count = 0
         self.skip_count = 0
         self.fail_count = 0
@@ -192,7 +222,11 @@ class BatchProgressThrottler:
         except Exception as exc:
             logger.debug("checkpoint/outcome hook skipped: %s", exc)
 
-    def _slot_metrics(self, slot_used: int | None, lease_left_sec: int | None) -> tuple[int, int | None]:
+    def _slot_metrics(
+        self,
+        slot_used: int | None,
+        lease_left_sec: int | None,
+    ) -> tuple[int, int | None]:
         if self.coordinator is None:
             return max(0, int(slot_used or 0)), lease_left_sec
         used = self.coordinator.active_count() if slot_used is None else int(slot_used)
@@ -233,6 +267,8 @@ class BatchProgressThrottler:
                 return
 
             try:
+                from cantarella.ui_router import render_transfer_progress
+
                 elapsed = int(max(0.0, now - self.started_at))
                 slots_n, lease_left = self._slot_metrics(slot_used, lease_left_sec)
                 text = render_transfer_progress(
@@ -328,7 +364,6 @@ async def run_batch_with_throttler(
         on_checkpoint=on_checkpoint,
     )
 
-    total = max(1, len(msg_ids))
     last_msg_id = msg_ids[-1] if msg_ids else 0
     cancelled = False
 
@@ -366,7 +401,11 @@ async def run_batch_with_throttler(
     finally:
         coordinator.release(user_id)
 
-    final_state = "CANCELLED" if cancelled else ("COMPLETE" if throttler.fail_count < fail_cap else "CAP-STOP")
+    final_state = (
+        "CANCELLED"
+        if cancelled
+        else ("COMPLETE" if throttler.fail_count < fail_cap else "CAP-STOP")
+    )
     throttler.set_state(final_state)
     await throttler.push(
         done=throttler.ok_count + throttler.skip_count + throttler.fail_count,
