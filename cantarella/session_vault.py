@@ -1,6 +1,9 @@
 import datetime as dt
+import logging
 import os
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+
+logger = logging.getLogger(__name__)
 
 AUTH_DEAD_CODES = (
     "AUTH_KEY_UNREGISTERED",
@@ -15,7 +18,15 @@ def _load_vault() -> MultiFernet | None:
     raw = os.getenv("SESSION_ENC_KEY", "").strip()
     if not raw:
         return None
-    keys = [Fernet(k.strip().encode("utf-8")) for k in raw.split(",") if k.strip()]
+    keys = []
+    for part in raw.split(","):
+        k = part.strip()
+        if not k:
+            continue
+        try:
+            keys.append(Fernet(k.encode("utf-8")))
+        except Exception as exc:
+            logger.warning("Ignoring invalid SESSION_ENC_KEY entry: %s", exc)
     return MultiFernet(keys) if keys else None
 
 
@@ -27,13 +38,18 @@ def vault_configured() -> bool:
 
 
 def encode_for_mode(raw_session: str, encrypt_enabled: bool) -> tuple[str, str]:
-    val = raw_session.strip()
+    val = (raw_session or "").strip()
     if not encrypt_enabled or _VAULT is None:
         return val, "plain"
     if val.startswith("enc:"):
         return val, "encrypted"
     token = _VAULT.encrypt(val.encode("utf-8")).decode("utf-8")
     return f"enc:{token}", "encrypted"
+
+
+def encode_session_for_storage(raw_session: str, *, encrypt: bool = False) -> str:
+    encoded, _ = encode_for_mode(raw_session, encrypt)
+    return encoded
 
 
 def decode_stored_session(stored: str | None) -> tuple[str | None, str]:
