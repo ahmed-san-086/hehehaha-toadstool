@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+from collections import OrderedDict
 from datetime import timezone, timedelta
 
 try:
@@ -12,7 +13,7 @@ from pyrogram.types import Message, BotCommand
 from pyrogram.errors import FloodWait
 from config import API_ID, API_HASH, BOT_TOKEN, LOG_CHANNEL, ADMINS
 from database.db import db
-from logger import LOGGER
+from logger import LOGGER, LOG_BUFFER
 
 try:
     from keep_alive import keep_alive
@@ -21,7 +22,10 @@ except ImportError:
 
 logger = LOGGER(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
-USER_CACHE = set()
+
+# Bounded LRU cache to prevent unbounded RAM growth
+USER_CACHE: OrderedDict[int, None] = OrderedDict()
+USER_CACHE_MAX = 2000
 
 LOGO = r"""
   ██████╗  ██╗  ██╗  █████╗  ███╗   ██╗ ██████╗   █████╗  ██╗
@@ -31,6 +35,15 @@ LOGO = r"""
   ██████╔╝ ██║  ██║ ██║  ██║ ██║ ╚████║ ██║      ██║  ██║ ███████
     𝙱𝙾𝚃 𝚆𝙾𝚁𝙺𝙸𝙽𝙶 𝙿𝚁𝙾𝙿𝙴𝚁𝙻𝚈....
 """
+
+
+def _cache_user(user_id: int) -> None:
+    if user_id in USER_CACHE:
+        USER_CACHE.move_to_end(user_id)
+        return
+    USER_CACHE[user_id] = None
+    while len(USER_CACHE) > USER_CACHE_MAX:
+        USER_CACHE.popitem(last=False)
 
 
 class Bot(Client):
@@ -104,7 +117,11 @@ class Bot(Client):
 
     async def stop(self, *args):
         try:
-            await self.send_message(LOG_CHANNEL, "<b><i>❌ Bot is going Offline</i></b>")
+            tail = "\n".join(list(LOG_BUFFER)[-8:])
+            msg = "<b><i>❌ Bot is going Offline</i></b>"
+            if tail:
+                msg += f"\n<pre>{tail[-1500:]}</pre>"
+            await self.send_message(LOG_CHANNEL, msg)
         except Exception:
             pass
         await asyncio.shield(super().stop())
@@ -159,7 +176,7 @@ async def new_user_log(bot: Client, message: Message):
         except Exception:
             pass
 
-    USER_CACHE.add(user.id)
+    _cache_user(user.id)
 
 
 @BotInstance.on_message(filters.command("cmd") & filters.user(ADMINS))
