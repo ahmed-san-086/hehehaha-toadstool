@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import signal
+import time
 from collections import OrderedDict
 from datetime import timedelta, timezone
 
@@ -15,6 +16,7 @@ from pyrogram.types import BotCommand, Message
 
 from cantarella.batch_runtime import purge_orphan_downloads
 from cantarella.start import COORDINATOR, batch_temp
+from cantarella.ui_router import register_ui_handlers
 from config import ADMINS, API_HASH, API_ID, BOT_TOKEN, LOG_CHANNEL
 from database.db import db
 from logger import LOGGER, LOG_BUFFER
@@ -65,6 +67,7 @@ class Bot(Client):
         )
         self._keep_alive_started = False
         self._shutting_down = False
+        self._ui_registered = False
 
     def _install_signal_handlers(self):
         try:
@@ -91,8 +94,37 @@ class Bot(Client):
             except asyncio.TimeoutError:
                 for t in tasks:
                     t.cancel()
-        COORDINATOR.sweep_stale(max_age_sec=0)
+        try:
+            COORDINATOR.sweep_stale(now=time.monotonic() + 1e9)
+        except Exception:
+            try:
+                COORDINATOR.slots.clear()
+            except Exception:
+                pass
         await self.stop()
+
+    def _register_ui_once(self) -> None:
+        if self._ui_registered:
+            return
+        db_client = getattr(db, "client", None) or getattr(db, "_client", None)
+        users_col = getattr(db, "col", None) or getattr(db, "users", None)
+        audit_col = getattr(db, "audit_col", None) or getattr(db, "audit", None)
+        admin_ids = {int(x) for x in (ADMINS or set())}
+        owner_id = next(iter(admin_ids), 0)
+
+        register_ui_handlers(
+            self,
+            db_client=db_client,
+            users_col=users_col,
+            audit_col=audit_col,
+            coordinator=COORDINATOR,
+            admins=admin_ids,
+            owner_id=owner_id,
+            free_limit=10,
+            max_batch=50,
+            max_concurrent=getattr(COORDINATOR, "max_concurrent", 1),
+        )
+        self._ui_registered = True
 
     async def start(self, *args, **kwargs):
         print(LOGO)
@@ -111,6 +143,8 @@ class Bot(Client):
                 logger.info("Keep-alive server started.")
             except Exception as e:
                 logger.warning(f"Keep-alive failed: {e}")
+
+        self._register_ui_once()
 
         while True:
             try:
