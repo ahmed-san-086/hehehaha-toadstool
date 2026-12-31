@@ -12,9 +12,12 @@ from flask import Flask, Response
 
 app = Flask(__name__)
 
-@app.route("/", methods=["GET"])
+
+@app.route("/", methods=["GET", "HEAD"])
+@app.route("/healthz", methods=["GET", "HEAD"])
 def health():
     return Response("OK", status=200)
+
 
 def _run():
     port = int(os.environ.get("PORT", 8080))
@@ -24,6 +27,7 @@ def _run():
         debug=False,
         use_reloader=False
     )
+
 
 def keep_alive():
     t = threading.Thread(target=_run)
