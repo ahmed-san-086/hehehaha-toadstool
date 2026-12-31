@@ -31,6 +31,7 @@ LOGO = r"""
     𝙱𝙾𝚃 𝚆𝙾𝚁𝙺𝙸𝙽𝙶 𝙿𝚁𝙾𝙿𝙴𝚁𝙻𝚈....
 """
 
+
 class Bot(Client):
     def __init__(self):
         super().__init__(
@@ -39,7 +40,7 @@ class Bot(Client):
             api_hash=API_HASH,
             bot_token=BOT_TOKEN,
             plugins=dict(root="cantarella"),
-            workers=10, 
+            workers=10,
             sleep_threshold=15,
             max_concurrent_transmissions=5,
             ipv6=False,
@@ -47,7 +48,7 @@ class Bot(Client):
         )
         self._keep_alive_started = False
 
-    async def start(self):
+    async def start(self, *args, **kwargs):
         print(LOGO)
 
         # 1. Start keep-alive BEFORE attempting Telegram login
@@ -66,8 +67,8 @@ class Bot(Client):
         # 2. FIX FOR FLOOD WAIT: Resilient Login Loop
         while True:
             try:
-                await super().start()
-                break # Success!
+                await super().start(*args, **kwargs)
+                break  # Success!
             except FloodWait as e:
                 wait_time = int(e.value) + 10
                 logger.warning(f"FLOOD_WAIT detected during login. Sleeping for {wait_time}s...")
@@ -107,7 +108,7 @@ class Bot(Client):
     async def stop(self, *args):
         try:
             await self.send_message(LOG_CHANNEL, "<b><i>❌ Bot is going Offline</i></b>")
-        except:
+        except Exception:
             pass
         await asyncio.shield(super().stop())
         logger.info("Bot stopped cleanly")
@@ -135,7 +136,9 @@ class Bot(Client):
         ]
         await self.set_bot_commands(commands)
 
+
 BotInstance = Bot()
+
 
 @BotInstance.on_message(filters.private & filters.incoming, group=-1)
 async def new_user_log(bot: Client, message: Message):
@@ -145,7 +148,7 @@ async def new_user_log(bot: Client, message: Message):
 
     if not await db.is_user_exist(user.id):
         await db.add_user(user.id, user.first_name)
-        
+
         now = datetime.datetime.now(IST)
         log_text = (
             f"<b>#NewUser 👤</b>\n"
@@ -155,10 +158,11 @@ async def new_user_log(bot: Client, message: Message):
         )
         try:
             await bot.send_message(LOG_CHANNEL, log_text)
-        except:
+        except Exception:
             pass
-    
+
     USER_CACHE.add(user.id)
+
 
 @BotInstance.on_message(filters.command("cmd") & filters.user(ADMINS))
 async def update_commands(bot: Client, message: Message):
@@ -167,6 +171,7 @@ async def update_commands(bot: Client, message: Message):
         await message.reply_text("✅ Commands menu updated!")
     except Exception as e:
         await message.reply_text(f"❌ Error: {e}")
+
 
 if __name__ == "__main__":
     BotInstance.run()
