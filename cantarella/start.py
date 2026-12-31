@@ -5,6 +5,7 @@ import random
 import shutil
 import time
 from collections import deque
+
 from pyrogram import Client, enums, filters
 from pyrogram.errors import (
     AuthKeyUnregistered,
@@ -27,7 +28,13 @@ from database.db import db
 from logger import LOGGER
 
 logger = LOGGER(__name__)
-COORDINATOR = BatchCoordinator(max_concurrent_transfers=1)
+COORDINATOR = BatchCoordinator(max_concurrent=1)
+if not hasattr(COORDINATOR, "io_sem"):
+    COORDINATOR.io_sem = asyncio.Semaphore(1)
+if not hasattr(COORDINATOR, "register_task"):
+    COORDINATOR.register_task = lambda uid, task: COORDINATOR.acquire(uid, f"task:{id(task)}")
+if not hasattr(COORDINATOR, "release_task"):
+    COORDINATOR.release_task = lambda uid: COORDINATOR.release(uid)
 
 SUBSCRIPTION = os.environ.get("SUBSCRIPTION", "https://graph.org/file/242b7f1b52743938d81f1.jpg")
 START_IMAGE_FALLBACK = os.environ.get("START_IMAGE_FALLBACK", "https://i.postimg.cc/kX9tjGXP/16.png")
@@ -438,7 +445,12 @@ async def send_start(client: Client, message: Message):
 @Client.on_message(filters.command(["help"]))
 async def send_help(client: Client, message: Message):
     buttons = [[InlineKeyboardButton("❌ Close Menu", callback_data="close_btn")]]
-    await client.send_message(message.chat.id, script.HELP_TXT, reply_markup=InlineKeyboardMarkup(buttons), parse_mode=enums.ParseMode.HTML)
+    await client.send_message(
+        message.chat.id,
+        script.HELP_TXT,
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode=enums.ParseMode.HTML,
+    )
 
 
 @Client.on_message(filters.command(["plan", "myplan", "premium"]))
@@ -447,7 +459,13 @@ async def send_plan(client: Client, message: Message):
         [InlineKeyboardButton("📸 Send Payment Proof", url="https://t.me/urr_sanji")],
         [InlineKeyboardButton("❌ Close Menu", callback_data="close_btn")],
     ]
-    await client.send_photo(message.chat.id, SUBSCRIPTION, caption=script.PREMIUM_TEXT.format(UPI_ID, QR_CODE), reply_markup=InlineKeyboardMarkup(buttons), parse_mode=enums.ParseMode.HTML)
+    await client.send_photo(
+        message.chat.id,
+        SUBSCRIPTION,
+        caption=script.PREMIUM_TEXT.format(UPI_ID, QR_CODE),
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode=enums.ParseMode.HTML,
+    )
 
 
 @Client.on_message(filters.command(["cancel"]))
@@ -481,7 +499,11 @@ async def settings_panel(client, callback_query):
         f"<b>Session Mode:</b> <code>{vault_lbl}</code>\n"
         f"<b>User ID:</b> <code>{user_id}</code>"
     )
-    await callback_query.edit_message_caption(caption=text, reply_markup=buttons, parse_mode=enums.ParseMode.HTML)
+    await callback_query.edit_message_caption(
+        caption=text,
+        reply_markup=buttons,
+        parse_mode=enums.ParseMode.HTML,
+    )
 
 
 @Client.on_message(filters.text & filters.private & ~filters.regex("^/"))
@@ -505,11 +527,19 @@ async def save(client: Client, message: Message):
 
     if await db.check_limit(user_id):
         btn = InlineKeyboardMarkup([[InlineKeyboardButton("💎 Upgrade to Premium", callback_data="buy_premium")]])
-        return await message.reply_photo(SUBSCRIPTION, caption=script.LIMIT_REACHED, reply_markup=btn, parse_mode=enums.ParseMode.HTML)
+        return await message.reply_photo(
+            SUBSCRIPTION,
+            caption=script.LIMIT_REACHED,
+            reply_markup=btn,
+            parse_mode=enums.ParseMode.HTML,
+        )
 
     COORDINATOR.sweep_stale()
     if batch_temp.IS_BATCH.get(user_id) is False or user_id in COORDINATOR.slots:
-        return await message.reply_text("<b>⚠️ A Task is Currently Processing.</b>", parse_mode=enums.ParseMode.HTML)
+        return await message.reply_text(
+            "<b>⚠️ A Task is Currently Processing.</b>",
+            parse_mode=enums.ParseMode.HTML,
+        )
 
     current_task = asyncio.current_task()
     batch_temp.IS_BATCH[user_id] = False
@@ -534,7 +564,12 @@ async def save(client: Client, message: Message):
             if mode == "public":
                 try:
                     async with COORDINATOR.io_sem:
-                        copied = await client.copy_message(message.chat.id, chat_target, msgid, reply_to_message_id=message.id)
+                        copied = await client.copy_message(
+                            message.chat.id,
+                            chat_target,
+                            msgid,
+                            reply_to_message_id=message.id,
+                        )
                     stats["fetched"] += 1
                     stats["copied"] += 1
                     consecutive_misses = 0
@@ -542,7 +577,12 @@ async def save(client: Client, message: Message):
                     await db.save_batch_checkpoint(user_id, chat_target, msgid)
                     await _forward_to_dump(client, user_id, copied)
                     if idx < len(msg_ids) - 1:
-                        await asyncio.sleep(random.uniform(batch_temp.PACING["min_delay"], batch_temp.PACING["max_delay"]))
+                        await asyncio.sleep(
+                            random.uniform(
+                                batch_temp.PACING["min_delay"],
+                                batch_temp.PACING["max_delay"],
+                            )
+                        )
                     continue
                 except Exception:
                     pass
@@ -551,12 +591,18 @@ async def save(client: Client, message: Message):
                 meta = await db.get_session_meta(user_id)
                 if meta["quarantined"]:
                     stats["reason"] = "quarantined"
-                    await message.reply_text("<b>⚠️ Session Quarantined</b>\nUse /session or ask admin to unquarantine.", parse_mode=enums.ParseMode.HTML)
+                    await message.reply_text(
+                        "<b>⚠️ Session Quarantined</b>\nUse /session or ask admin to unquarantine.",
+                        parse_mode=enums.ParseMode.HTML,
+                    )
                     return
                 user_data = await db.get_session(user_id)
                 if not user_data:
                     stats["reason"] = "no_session"
-                    await message.reply("<b>🔒 Authentication Required</b>\nUse /login.", parse_mode=enums.ParseMode.HTML)
+                    await message.reply(
+                        "<b>🔒 Authentication Required</b>\nUse /login.",
+                        parse_mode=enums.ParseMode.HTML,
+                    )
                     return
                 acc = Client(
                     name=f"saverestricted_{user_id}",
@@ -573,7 +619,10 @@ async def save(client: Client, message: Message):
                 except Exception as e:
                     await db.quarantine_session(user_id, e)
                     stats["reason"] = "auth_failed"
-                    await message.reply(f"<b>❌ Authentication Failed</b>\n<code>{e}</code>", parse_mode=enums.ParseMode.HTML)
+                    await message.reply(
+                        f"<b>❌ Authentication Failed</b>\n<code>{e}</code>",
+                        parse_mode=enums.ParseMode.HTML,
+                    )
                     return
 
             outcome = await handle_restricted_content(client, acc, message, chat_target, msgid)
@@ -589,19 +638,34 @@ async def save(client: Client, message: Message):
                 await db.save_batch_checkpoint(user_id, chat_target, msgid)
             else:
                 consecutive_misses += 1
-                await db.save_batch_checkpoint(user_id, chat_target, max(fromID - 1, msgid - 1), failed_msgid=msgid)
+                await db.save_batch_checkpoint(
+                    user_id,
+                    chat_target,
+                    max(fromID - 1, msgid - 1),
+                    failed_msgid=msgid,
+                )
                 if consecutive_misses >= MAX_CONSECUTIVE_MISSES:
                     stats["reason"] = "circuit_breaker"
-                    await message.reply_text("🛑 Circuit breaker tripped after repeated empty/unavailable items.")
+                    await message.reply_text(
+                        "🛑 Circuit breaker tripped after repeated empty/unavailable items."
+                    )
                     break
 
             if idx < len(msg_ids) - 1:
-                await asyncio.sleep(random.uniform(batch_temp.PACING["min_delay"], batch_temp.PACING["max_delay"]))
+                await asyncio.sleep(
+                    random.uniform(
+                        batch_temp.PACING["min_delay"],
+                        batch_temp.PACING["max_delay"],
+                    )
+                )
                 if (idx + 1) % 15 == 0:
                     await asyncio.sleep(random.uniform(25.0, 45.0))
     except SessionDeadError:
         stats["reason"] = "session_dead"
-        await message.reply_text("<b>❌ Session Quarantined</b>\nUse /session or contact admin before re-logging in.", parse_mode=enums.ParseMode.HTML)
+        await message.reply_text(
+            "<b>❌ Session Quarantined</b>\nUse /session or contact admin before re-logging in.",
+            parse_mode=enums.ParseMode.HTML,
+        )
     except asyncio.CancelledError:
         stats["reason"] = "cancelled"
         await message.reply_text("🛑 Batch cancelled.")
@@ -632,7 +696,12 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
     file_size = _get_media_size(msg, msg_type)
     if file_size > FREE_LIMIT_SIZE and not await db.check_premium(user_id):
         btn = InlineKeyboardMarkup([[InlineKeyboardButton("💎 Upgrade to Premium", callback_data="buy_premium")]])
-        await client.send_message(message.chat.id, script.SIZE_LIMIT, reply_markup=btn, parse_mode=enums.ParseMode.HTML)
+        await client.send_message(
+            message.chat.id,
+            script.SIZE_LIMIT,
+            reply_markup=btn,
+            parse_mode=enums.ParseMode.HTML,
+        )
         return "skipped"
 
     meta = {
@@ -645,14 +714,23 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
     if msg_type == "Text":
         try:
             clean_txt = await apply_text_filters(user_id, msg.text or "", meta=meta)
-            sent_txt = await client.send_message(message.chat.id, clean_txt, parse_mode=enums.ParseMode.HTML)
+            sent_txt = await client.send_message(
+                message.chat.id,
+                clean_txt,
+                parse_mode=enums.ParseMode.HTML,
+            )
             await _forward_to_dump(client, user_id, sent_txt)
         except Exception:
             pass
         return "copied"
 
     await db.add_traffic(user_id)
-    smsg = await client.send_message(message.chat.id, "<b>⬇️ Starting Download...</b>", reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML)
+    smsg = await client.send_message(
+        message.chat.id,
+        "<b>⬇️ Starting Download...</b>",
+        reply_to_message_id=message.id,
+        parse_mode=enums.ParseMode.HTML,
+    )
 
     temp_dir = f"downloads/{message.id}_{msgid}"
     down_status_file = f"{message.id}downstatus.txt"
@@ -664,29 +742,44 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
 
     try:
         async with COORDINATOR.io_sem:
-            down_task = asyncio.create_task(downstatus(client, down_status_file, smsg, message.chat.id))
-            file = await acc.download_media(msg, file_name=f"{temp_dir}/", progress=progress, progress_args=[message, "down"])
+            down_task = asyncio.create_task(
+                downstatus(client, down_status_file, smsg, message.chat.id)
+            )
+            file = await acc.download_media(
+                msg,
+                file_name=f"{temp_dir}/",
+                progress=progress,
+                progress_args=[message, "down"],
+            )
             _safe_remove(down_status_file)
             if down_task:
                 down_task.cancel()
             if not file:
                 return "miss"
 
-            up_task = asyncio.create_task(upstatus(client, up_status_file, smsg, message.chat.id))
+            up_task = asyncio.create_task(
+                upstatus(client, up_status_file, smsg, message.chat.id)
+            )
             ph_path = None
             thumb_id = await db.get_thumbnail(user_id)
             if thumb_id:
                 try:
-                    ph_path = await client.download_media(thumb_id, file_name=f"{temp_dir}/custom_thumb.jpg")
+                    ph_path = await client.download_media(
+                        thumb_id, file_name=f"{temp_dir}/custom_thumb.jpg"
+                    )
                 except Exception as e:
                     logger.error(f"Failed to download custom thumb: {e}")
 
             if not ph_path:
                 try:
                     if msg_type == "Video" and msg.video.thumbs:
-                        ph_path = await acc.download_media(msg.video.thumbs[0].file_id, file_name=f"{temp_dir}/thumb.jpg")
+                        ph_path = await acc.download_media(
+                            msg.video.thumbs[0].file_id, file_name=f"{temp_dir}/thumb.jpg"
+                        )
                     elif msg_type == "Document" and msg.document.thumbs:
-                        ph_path = await acc.download_media(msg.document.thumbs[0].file_id, file_name=f"{temp_dir}/thumb.jpg")
+                        ph_path = await acc.download_media(
+                            msg.document.thumbs[0].file_id, file_name=f"{temp_dir}/thumb.jpg"
+                        )
                 except Exception:
                     pass
 
@@ -695,7 +788,9 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
             custom_caption = await db.get_caption(user_id)
             if custom_caption:
                 try:
-                    final_caption = custom_caption.format(filename=filename, size=humanbytes(file_size))
+                    final_caption = custom_caption.format(
+                        filename=filename, size=humanbytes(file_size)
+                    )
                 except Exception:
                     final_caption = custom_caption
             else:
@@ -703,13 +798,41 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
             final_caption = await apply_text_filters(user_id, final_caption, meta=meta)
 
             if msg_type == "Document":
-                sent_msg = await client.send_document(message.chat.id, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
+                sent_msg = await client.send_document(
+                    message.chat.id,
+                    file,
+                    thumb=ph_path,
+                    caption=final_caption,
+                    progress=progress,
+                    progress_args=[message, "up"],
+                )
             elif msg_type == "Video":
-                sent_msg = await client.send_video(message.chat.id, file, duration=msg.video.duration, width=msg.video.width, height=msg.video.height, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
+                sent_msg = await client.send_video(
+                    message.chat.id,
+                    file,
+                    duration=msg.video.duration,
+                    width=msg.video.width,
+                    height=msg.video.height,
+                    thumb=ph_path,
+                    caption=final_caption,
+                    progress=progress,
+                    progress_args=[message, "up"],
+                )
             elif msg_type == "Audio":
-                sent_msg = await client.send_audio(message.chat.id, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
+                sent_msg = await client.send_audio(
+                    message.chat.id,
+                    file,
+                    thumb=ph_path,
+                    caption=final_caption,
+                    progress=progress,
+                    progress_args=[message, "up"],
+                )
             elif msg_type == "Photo":
-                sent_msg = await client.send_photo(message.chat.id, file, caption=final_caption)
+                sent_msg = await client.send_photo(
+                    message.chat.id,
+                    file,
+                    caption=final_caption,
+                )
 
         await _forward_to_dump(client, user_id, sent_msg)
         return "copied"
@@ -749,21 +872,60 @@ async def button_callbacks(client: Client, callback_query: CallbackQuery):
             [InlineKeyboardButton("📸 Send Payment Proof", url="https://t.me/urr_sanji")],
             [InlineKeyboardButton("⬅️ Back to Home", callback_data="start_btn")],
         ]
-        await client.edit_message_media(message.chat.id, message.id, InputMediaPhoto(media=SUBSCRIPTION, caption=script.PREMIUM_TEXT.format(UPI_ID, QR_CODE)), reply_markup=InlineKeyboardMarkup(buttons))
+        await client.edit_message_media(
+            message.chat.id,
+            message.id,
+            InputMediaPhoto(
+                media=SUBSCRIPTION,
+                caption=script.PREMIUM_TEXT.format(UPI_ID, QR_CODE),
+            ),
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
     elif data == "help_btn":
         buttons = [[InlineKeyboardButton("⬅️ Back to Home", callback_data="start_btn")]]
-        await client.edit_message_caption(message.chat.id, message.id, caption=script.HELP_TXT, reply_markup=InlineKeyboardMarkup(buttons), parse_mode=enums.ParseMode.HTML)
+        await client.edit_message_caption(
+            message.chat.id,
+            message.id,
+            caption=script.HELP_TXT,
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode=enums.ParseMode.HTML,
+        )
     elif data == "about_btn":
         buttons = [[InlineKeyboardButton("⬅️ Back to Home", callback_data="start_btn")]]
-        await client.edit_message_caption(message.chat.id, message.id, caption=script.ABOUT_TXT, reply_markup=InlineKeyboardMarkup(buttons), parse_mode=enums.ParseMode.HTML)
+        await client.edit_message_caption(
+            message.chat.id,
+            message.id,
+            caption=script.ABOUT_TXT,
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode=enums.ParseMode.HTML,
+        )
     elif data == "start_btn":
         bot = await client.get_me()
         buttons = [
-            [InlineKeyboardButton("💎 Buy Premium", callback_data="buy_premium"), InlineKeyboardButton("🆘 Help & Guide", callback_data="help_btn")],
-            [InlineKeyboardButton("⚙️ Settings Panel", callback_data="settings_btn"), InlineKeyboardButton("ℹ️ About Bot", callback_data="about_btn")],
-            [InlineKeyboardButton("📢 Channels", callback_data="channels_info"), InlineKeyboardButton("👨‍💻 Owner", callback_data="dev_info")],
+            [
+                InlineKeyboardButton("💎 Buy Premium", callback_data="buy_premium"),
+                InlineKeyboardButton("🆘 Help & Guide", callback_data="help_btn"),
+            ],
+            [
+                InlineKeyboardButton("⚙️ Settings Panel", callback_data="settings_btn"),
+                InlineKeyboardButton("ℹ️ About Bot", callback_data="about_btn"),
+            ],
+            [
+                InlineKeyboardButton("📢 Channels", callback_data="channels_info"),
+                InlineKeyboardButton("👨‍💻 Owner", callback_data="dev_info"),
+            ],
         ]
-        await client.edit_message_media(message.chat.id, message.id, InputMediaPhoto(media=START_IMAGE_FALLBACK, caption=script.START_TXT.format(callback_query.from_user.mention, bot.username, bot.first_name)), reply_markup=InlineKeyboardMarkup(buttons))
+        await client.edit_message_media(
+            message.chat.id,
+            message.id,
+            InputMediaPhoto(
+                media=START_IMAGE_FALLBACK,
+                caption=script.START_TXT.format(
+                    callback_query.from_user.mention, bot.username, bot.first_name
+                ),
+            ),
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
     elif data == "close_btn":
         try:
             await message.delete()
