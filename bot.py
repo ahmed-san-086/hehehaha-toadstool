@@ -1,7 +1,8 @@
 import asyncio
 import datetime
+import signal
 from collections import OrderedDict
-from datetime import timezone, timedelta
+from datetime import timedelta, timezone
 
 try:
     asyncio.get_running_loop()
@@ -9,9 +10,12 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 from pyrogram import Client, filters
-from pyrogram.types import Message, BotCommand
 from pyrogram.errors import FloodWait
-from config import API_ID, API_HASH, BOT_TOKEN, LOG_CHANNEL, ADMINS
+from pyrogram.types import BotCommand, Message
+
+from cantarella.batch_runtime import purge_orphan_downloads
+from cantarella.start import COORDINATOR, batch_temp
+from config import ADMINS, API_HASH, API_ID, BOT_TOKEN, LOG_CHANNEL
 from database.db import db
 from logger import LOGGER, LOG_BUFFER
 
@@ -23,7 +27,6 @@ except ImportError:
 logger = LOGGER(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Bounded LRU cache to prevent unbounded RAM growth
 USER_CACHE: OrderedDict[int, None] = OrderedDict()
 USER_CACHE_MAX = 2000
 
@@ -61,9 +64,41 @@ class Bot(Client):
             in_memory=False,
         )
         self._keep_alive_started = False
+        self._shutting_down = False
+
+    def _install_signal_handlers(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._drain_and_stop(s)))
+            except (NotImplementedError, RuntimeError):
+                pass
+
+    async def _drain_and_stop(self, sig):
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        logger.warning(f"Received {sig.name}; draining active tasks...")
+        tasks = [t for t in batch_temp.ACTIVE_TASKS.values() if t and not t.done()]
+        for uid in list(batch_temp.IS_BATCH.keys()):
+            batch_temp.IS_BATCH[uid] = True
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=15.0)
+            except asyncio.TimeoutError:
+                for t in tasks:
+                    t.cancel()
+        COORDINATOR.sweep_stale(max_age_sec=0)
+        await self.stop()
 
     async def start(self, *args, **kwargs):
         print(LOGO)
+        purged = purge_orphan_downloads("downloads")
+        if purged:
+            logger.info(f"Startup orphan cleanup removed {purged} item(s).")
 
         if keep_alive and not self._keep_alive_started:
             try:
@@ -89,7 +124,12 @@ class Bot(Client):
                 logger.error(f"Critical Startup Error: {e}")
                 await asyncio.sleep(15)
 
+        self._install_signal_handlers()
         me = await self.get_me()
+
+        warnings = await db.bootstrap_reliability()
+        if warnings:
+            logger.warning(f"Index bootstrap warnings: {warnings}")
 
         try:
             user_count = await db.total_users_count()
@@ -133,6 +173,7 @@ class Bot(Client):
             BotCommand("help", "Show help"),
             BotCommand("login", "Login"),
             BotCommand("logout", "Logout"),
+            BotCommand("session", "Vault/Standard mode & status"),
             BotCommand("cancel", "Cancel current action"),
             BotCommand("ops", "Owner control panel"),
             BotCommand("myplan", "Check your plan"),
@@ -163,7 +204,6 @@ async def new_user_log(bot: Client, message: Message):
 
     if not await db.is_user_exist(user.id):
         await db.add_user(user.id, user.first_name)
-
         now = datetime.datetime.now(IST)
         log_text = (
             f"<b>#NewUser 👤</b>\n"
