@@ -1,7 +1,5 @@
 import asyncio
 import datetime
-import sys
-import os
 from datetime import timezone, timedelta
 
 try:
@@ -9,14 +7,13 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from pyrogram import Client, filters, enums, __version__ as pyrogram_version
+from pyrogram import Client, filters
 from pyrogram.types import Message, BotCommand
-from pyrogram.errors import FloodWait, RPCError
+from pyrogram.errors import FloodWait
 from config import API_ID, API_HASH, BOT_TOKEN, LOG_CHANNEL, ADMINS
 from database.db import db
 from logger import LOGGER
 
-# Keep-alive server (Render / Heroku)
 try:
     from keep_alive import keep_alive
 except ImportError:
@@ -24,15 +21,13 @@ except ImportError:
 
 logger = LOGGER(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
-
-# Small cache for your ~200 users to prevent DB lag
 USER_CACHE = set()
 
 LOGO = r"""
-  ██████╗  ██╗  ██╗  █████╗  ███╗   ██╗ ██████╗   █████╗  ██╗      
-  ██╔══██╗ ██║  ██║ ██╔══██╗ ████╗  ██║ ██╔══██╗ ██╔══██╗ ██║      
-  ██║  ██║ ███████║ ███████║ ██╔██╗ ██║ ██████╔╝ ███████║ ██║      
-  ██║  ██║ ██╔══██║ ██╔══██║ ██║╚██╗██║ ██╔═══╝  ██╔══██║ ██║      
+  ██████╗  ██╗  ██╗  █████╗  ███╗   ██╗ ██████╗   █████╗  ██╗
+  ██╔══██╗ ██║  ██║ ██╔══██╗ ████╗  ██║ ██╔══██╗ ██╔══██╗ ██║
+  ██║  ██║ ███████║ ███████║ ██╔██╗ ██║ ██████╔╝ ███████║ ██║
+  ██║  ██║ ██╔══██║ ██╔══██║ ██║╚██╗██║ ██╔═══╝  ██╔══██║ ██║
   ██████╔╝ ██║  ██║ ██║  ██║ ██║ ╚████║ ██║      ██║  ██║ ███████
     𝙱𝙾𝚃 𝚆𝙾𝚁𝙺𝙸𝙽𝙶 𝙿𝚁𝙾𝙿𝙴𝚁𝙻𝚈....
 """
@@ -46,9 +41,9 @@ class Bot(Client):
             api_hash=API_HASH,
             bot_token=BOT_TOKEN,
             plugins=dict(root="cantarella"),
-            workers=10,
-            sleep_threshold=15,
-            max_concurrent_transmissions=5,
+            workers=2,
+            sleep_threshold=60,
+            max_concurrent_transmissions=1,
             ipv6=False,
             in_memory=False,
         )
@@ -57,7 +52,6 @@ class Bot(Client):
     async def start(self, *args, **kwargs):
         print(LOGO)
 
-        # 1. Start keep-alive BEFORE attempting Telegram login
         if keep_alive and not self._keep_alive_started:
             try:
                 loop = asyncio.get_running_loop()
@@ -70,11 +64,10 @@ class Bot(Client):
             except Exception as e:
                 logger.warning(f"Keep-alive failed: {e}")
 
-        # 2. FIX FOR FLOOD WAIT: Resilient Login Loop
         while True:
             try:
                 await super().start(*args, **kwargs)
-                break  # Success!
+                break
             except FloodWait as e:
                 wait_time = int(e.value) + 10
                 logger.warning(f"FLOOD_WAIT detected during login. Sleeping for {wait_time}s...")
@@ -85,7 +78,6 @@ class Bot(Client):
 
         me = await self.get_me()
 
-        # 3. DB Stats
         try:
             user_count = await db.total_users_count()
             logger.info(f"MongoDB Connected: {user_count} users found.")
@@ -93,14 +85,13 @@ class Bot(Client):
             logger.error(f"DB stats failed: {e}")
             user_count = "Unknown"
 
-        # 4. Startup notification
         now = datetime.datetime.now(IST)
         startup_text = (
             f"<b><i>🤖 Bot Successfully Started ♻️</i></b>\n\n"
             f"<b>Bot:</b> @{me.username}\n"
-            f"<b>Users:</b> <code>{user_count} / 200</code>\n"
+            f"<b>Users:</b> <code>{user_count}</code>\n"
             f"<b>Time:</b> <code>{now.strftime('%I:%M %p')} IST</code>\n\n"
-            f"<b>Developed by @cantarellabots</b>"
+            f"<b>Owner: @urr_sanji</b>"
         )
 
         try:
@@ -126,6 +117,7 @@ class Bot(Client):
             BotCommand("login", "Login"),
             BotCommand("logout", "Logout"),
             BotCommand("cancel", "Cancel current action"),
+            BotCommand("ops", "Owner control panel"),
             BotCommand("myplan", "Check your plan"),
             BotCommand("premium", "Premium info"),
             BotCommand("setchat", "Set target chat"),
