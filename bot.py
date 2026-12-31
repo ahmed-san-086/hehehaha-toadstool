@@ -110,15 +110,31 @@ class Bot(Client):
     def _register_ui_once(self) -> None:
         if self._ui_registered:
             return
-        db_client = getattr(db, "client", None) or getattr(db, "_client", None)
-        users_col = getattr(db, "col", None) or getattr(db, "users", None)
-        audit_col = getattr(db, "audit_col", None) or getattr(db, "audit", None)
+        motor_db = getattr(db, "db", None)
+        if motor_db is None:
+            motor_db = getattr(db, "client", None)
+        if motor_db is None:
+            motor_db = getattr(db, "_client", None)
+
+        users_col = getattr(db, "col", None)
+        if users_col is None:
+            users_col = getattr(db, "users", None)
+
+        audit_col = getattr(db, "audit_col", None)
+        if audit_col is None:
+            audit_col = getattr(db, "audit", None)
+        if audit_col is None and motor_db is not None:
+            try:
+                audit_col = motor_db["admin_audit"]
+            except Exception:
+                audit_col = None
+
         admin_ids = {int(x) for x in (ADMINS or set())}
         owner_id = next(iter(admin_ids), 0)
 
         register_ui_handlers(
             self,
-            db_client=db_client,
+            db_client=motor_db,
             users_col=users_col,
             audit_col=audit_col,
             coordinator=COORDINATOR,
