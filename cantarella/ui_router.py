@@ -391,7 +391,7 @@ def _render_home(
 ) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     is_pro = bool(doc.get("is_premium", False))
-    used = _safe_int(doc.get("daily_used", 0), 0)
+    used = _safe_int(doc.get("daily_usage", 0), 0)
     keys_n = _key_count()
     vault_ok = vault_configured()
     enc_on = bool(doc.get("encrypt_session", False))
@@ -536,7 +536,7 @@ def _render_plan(
 ) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     is_pro = bool(doc.get("is_premium", False))
-    used = _safe_int(doc.get("daily_used", 0), 0)
+    used = _safe_int(doc.get("daily_usage", 0), 0)
     expiry = _scrub(
         doc.get("premium_expiry") or ("Active" if is_pro else "Free Tier"),
         "Free Tier",
@@ -862,9 +862,9 @@ def register_ui_handlers(
             if action == "sweep":
                 try:
                     cleared, _ = coordinator.sweep_stale()
-                    if audit_col is not None:
+                    if db_client is not None and hasattr(db_client, "command"):
                         await record_audit(
-                            audit_col,
+                            db_client,
                             actor_id=uid,
                             action="ops_sweep",
                             detail=f"cleared={len(cleared)}",
