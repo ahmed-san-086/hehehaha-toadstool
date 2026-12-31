@@ -76,7 +76,9 @@ class Bot(Client):
             return
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._drain_and_stop(s)))
+                loop.add_signal_handler(
+                    sig, lambda s=sig: asyncio.create_task(self._drain_and_stop(s))
+                )
             except (NotImplementedError, RuntimeError):
                 pass
 
@@ -90,7 +92,9 @@ class Bot(Client):
             batch_temp.IS_BATCH[uid] = True
         if tasks:
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=15.0)
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True), timeout=15.0
+                )
             except asyncio.TimeoutError:
                 for t in tasks:
                     t.cancel()
@@ -152,7 +156,9 @@ class Bot(Client):
                 break
             except FloodWait as e:
                 wait_time = int(e.value) + 10
-                logger.warning(f"FLOOD_WAIT detected during login. Sleeping for {wait_time}s...")
+                logger.warning(
+                    f"FLOOD_WAIT detected during login. Sleeping for {wait_time}s..."
+                )
                 await asyncio.sleep(wait_time)
             except Exception as e:
                 logger.error(f"Critical Startup Error: {e}")
