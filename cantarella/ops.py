@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import io
+import json
 import logging
 import os
 import resource
@@ -11,6 +12,7 @@ import time
 from typing import Any
 
 from pyrogram import Client, enums, filters
+from pyrogram.errors import FloodWait, InputUserDeactivated, PeerIdInvalid, UserIsBlocked
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -34,7 +36,7 @@ from database.db_reliability import ensure_audit_ttl_index, ping_db_ms, record_a
 
 logger = logging.getLogger("cantarella.ops")
 
-RULE = "━━━━━━━━━━━━━━━━━━━━━━━━"
+RULE = "------------------------"
 _OPS_STARTED_MONO = time.monotonic()
 
 
@@ -116,16 +118,16 @@ def _ops_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📊 Stats", callback_data="ops_stats"),
-                InlineKeyboardButton("🧹 Sweep Slots", callback_data="ops_sweep"),
+                InlineKeyboardButton("Stats", callback_data="ops_stats"),
+                InlineKeyboardButton("Sweep Slots", callback_data="ops_sweep"),
             ],
             [
-                InlineKeyboardButton("⚠️ Errors", callback_data="ops_errors"),
-                InlineKeyboardButton("📄 Export JSON", callback_data="ops_export"),
+                InlineKeyboardButton("Errors", callback_data="ops_errors"),
+                InlineKeyboardButton("Export JSON", callback_data="ops_export"),
             ],
             [
-                InlineKeyboardButton("🗂️ TTL Index", callback_data="ops_ttl"),
-                InlineKeyboardButton("🔄 Refresh", callback_data="ops_refresh"),
+                InlineKeyboardButton("TTL Index", callback_data="ops_ttl"),
+                InlineKeyboardButton("Refresh", callback_data="ops_refresh"),
             ],
         ]
     )
@@ -152,14 +154,14 @@ async def _build_ops_text(client: Client) -> str:
     ping_str = f"{ping_ms} ms" if ping_ms is not None else "err"
 
     return (
-        f"<b>🛰️ Cantarella Ops Panel</b>\n"
+        f"<b>Cantarella Ops Panel</b>\n"
         f"{RULE}\n"
         f"<blockquote>"
-        f"<b>Uptime:</b> <code>{uptime_h:02d}:{uptime_m:02d}:{uptime_s:02d}</code> · <b>DB Ping:</b> <code>{_esc(ping_str)}</code>\n"
-        f"<b>RAM:</b> <code>{mem_mb:.1f}/{RENDER_RAM_LIMIT_MB:.0f} MB</code> · <b>/tmp Free:</b> <code>{free_gb:.2f} GB</code>\n"
-        f"<b>Downloads:</b> <code>{dl_mb:.2f} MB</code> · <b>Slots:</b> <code>{snap['active_count']}/{snap['max_concurrent']}</code>\n"
-        f"<b>Users:</b> <code>{total_users}</code> · <b>Pro:</b> <code>{pro_users}</code> · <b>Blocked:</b> <code>{blocked_users}</code>\n"
-        f"<b>Limits:</b> Batch <code>{MAX_BATCH_RANGE}</code> · Free Daily <code>{FREE_DAILY_LIMIT}</code>"
+        f"<b>Uptime:</b> <code>{uptime_h:02d}:{uptime_m:02d}:{uptime_s:02d}</code> . <b>DB Ping:</b> <code>{_esc(ping_str)}</code>\n"
+        f"<b>RAM:</b> <code>{mem_mb:.1f}/{RENDER_RAM_LIMIT_MB:.0f} MB</code> . <b>/tmp Free:</b> <code>{free_gb:.2f} GB</code>\n"
+        f"<b>Downloads:</b> <code>{dl_mb:.2f} MB</code> . <b>Slots:</b> <code>{snap['active_count']}/{snap['max_concurrent']}</code>\n"
+        f"<b>Users:</b> <code>{total_users}</code> . <b>Pro:</b> <code>{pro_users}</code> . <b>Blocked:</b> <code>{blocked_users}</code>\n"
+        f"<b>Limits:</b> Batch <code>{MAX_BATCH_RANGE}</code> . Free Daily <code>{FREE_DAILY_LIMIT}</code>"
         f"</blockquote>"
     )
 
@@ -167,11 +169,10 @@ async def _build_ops_text(client: Client) -> str:
 @Client.on_message(filters.command("ops") & filters.private, group=1)
 async def ops_panel_cmd(client: Client, message: Message) -> None:
     if not message.from_user or not _is_admin(message.from_user.id):
-        await message.reply_text("⛔ Admin access required.")
+        await message.reply_text("Admin access required.")
         return
-    text = await _build_ops_text(client)
     await message.reply_text(
-        text,
+        await _build_ops_text(client),
         reply_markup=_ops_keyboard(),
         parse_mode=enums.ParseMode.HTML,
         disable_web_page_preview=True,
@@ -181,7 +182,7 @@ async def ops_panel_cmd(client: Client, message: Message) -> None:
 @Client.on_message(filters.command("dblinks") & filters.private, group=1)
 async def dblinks_cmd(client: Client, message: Message) -> None:
     if not message.from_user or not _is_admin(message.from_user.id):
-        await message.reply_text("⛔ Admin access required.")
+        await message.reply_text("Admin access required.")
         return
     await db.ensure_indexes()
     await ensure_audit_ttl_index(getattr(db, "_client", None), db_name=DB_NAME)
@@ -191,26 +192,39 @@ async def dblinks_cmd(client: Client, message: Message) -> None:
         action="dblinks_sync",
         detail=f"db={DB_NAME}",
     )
-    await message.reply_text(f"✅ Verified indexes on <code>{_esc(DB_NAME)}</code>.", parse_mode=enums.ParseMode.HTML)
+    await message.reply_text(f"Verified indexes on <code>{_esc(DB_NAME)}</code>.", parse_mode=enums.ParseMode.HTML)
 
 
 @Client.on_message(filters.command("users") & filters.private, group=1)
 async def users_count_cmd(client: Client, message: Message) -> None:
     if not message.from_user or not _is_admin(message.from_user.id):
-        await message.reply_text("⛔ Admin access required.")
+        await message.reply_text("Admin access required.")
         return
-    total = await db.col.count_documents({})
+    total = await db.total_users_count()
     active = await db.col.count_documents({"bot_blocked": {"$ne": True}})
     await message.reply_text(
-        f"<b>Users:</b> <code>{total}</code> total · <code>{active}</code> reachable",
+        f"<b>Users:</b> <code>{total}</code> total . <code>{active}</code> reachable",
         parse_mode=enums.ParseMode.HTML,
     )
+
+    users_list = []
+    async for doc in db.col.find({}, {"id": 1, "user_id": 1, "name": 1, "username": 1}).limit(2000):
+        users_list.append(
+            {
+                "id": doc.get("id") or doc.get("user_id"),
+                "name": doc.get("name", "User"),
+                "username": doc.get("username", ""),
+            }
+        )
+    bio = io.BytesIO(json.dumps(users_list, indent=2, ensure_ascii=False).encode("utf-8"))
+    bio.name = "cantarella_users.json"
+    await message.reply_document(bio, caption=f"Recorded {len(users_list)} users")
 
 
 @Client.on_message(filters.command("premium_users") & filters.private, group=1)
 async def premium_users_cmd(client: Client, message: Message) -> None:
     if not message.from_user or not _is_admin(message.from_user.id):
-        await message.reply_text("⛔ Admin access required.")
+        await message.reply_text("Admin access required.")
         return
     cursor = db.col.find({"is_premium": True}, {"id": 1, "user_id": 1, "name": 1}).limit(25)
     docs = [doc async for doc in cursor]
@@ -218,11 +232,11 @@ async def premium_users_cmd(client: Client, message: Message) -> None:
         await message.reply_text("No active premium users found.")
         return
     lines = [
-        f"• <code>{doc.get('id') or doc.get('user_id')}</code> — {_esc(doc.get('name'), 'User', 32)}"
+        f"* <code>{doc.get('id') or doc.get('user_id')}</code> - {_esc(doc.get('name'), 'User', 32)}"
         for doc in docs
     ]
     await message.reply_text(
-        "<b>💎 Premium Users (up to 25)</b>\n" + "\n".join(lines),
+        "<b>Premium Users (up to 25)</b>\n" + "\n".join(lines),
         parse_mode=enums.ParseMode.HTML,
     )
 
@@ -230,24 +244,45 @@ async def premium_users_cmd(client: Client, message: Message) -> None:
 @Client.on_message(filters.command("broadcast") & filters.private, group=1)
 async def broadcast_cmd(client: Client, message: Message) -> None:
     if not message.from_user or not _is_admin(message.from_user.id):
-        await message.reply_text("⛔ Admin access required.")
-        return
-    parts = (message.text or "").split(None, 1)
-    if len(parts) < 2 or not parts[1].strip():
-        await message.reply_text("Usage: <code>/broadcast &lt;message&gt;</code>", parse_mode=enums.ParseMode.HTML)
+        await message.reply_text("Admin access required.")
         return
 
-    payload = parts[1].strip()[:2000]
-    sent = 0
-    failed = 0
+    reply_msg = message.reply_to_message
+    parts = (message.text or "").split(None, 1)
+    payload = parts[1].strip()[:2000] if len(parts) == 2 and parts[1].strip() else ""
+
+    if reply_msg is None and not payload:
+        await message.reply_text("Reply to a post or run <code>/broadcast &lt;message&gt;</code>.", parse_mode=enums.ParseMode.HTML)
+        return
+
+    sent = failed = blocked = deleted = 0
     cursor = db.col.find({"bot_blocked": {"$ne": True}}, {"id": 1, "user_id": 1})
     async for doc in cursor:
         uid = doc.get("id") or doc.get("user_id")
         if not uid:
             continue
         try:
-            await client.send_message(int(uid), payload, disable_web_page_preview=True)
+            if reply_msg is not None:
+                await reply_msg.copy(chat_id=int(uid))
+            else:
+                await client.send_message(int(uid), payload, disable_web_page_preview=True)
             sent += 1
+        except FloodWait as fw:
+            await asyncio.sleep(float(fw.value) + 1.0)
+            try:
+                if reply_msg is not None:
+                    await reply_msg.copy(chat_id=int(uid))
+                else:
+                    await client.send_message(int(uid), payload, disable_web_page_preview=True)
+                sent += 1
+            except Exception:
+                failed += 1
+        except UserIsBlocked:
+            blocked += 1
+            await db.update_user_fields(int(uid), {"bot_blocked": True, "blocked_reason": "user_blocked"})
+        except (InputUserDeactivated, PeerIdInvalid):
+            deleted += 1
+            await db.update_user_fields(int(uid), {"is_deleted": True})
         except Exception:
             failed += 1
         await asyncio.sleep(0.08)
@@ -256,10 +291,11 @@ async def broadcast_cmd(client: Client, message: Message) -> None:
         getattr(db, "_client", None),
         actor_id=int(message.from_user.id),
         action="broadcast",
-        detail=f"sent={sent} failed={failed}",
+        detail=f"sent={sent} blocked={blocked} deleted={deleted} failed={failed}",
     )
     await message.reply_text(
-        f"📢 Broadcast complete: <code>{sent}</code> sent, <code>{failed}</code> failed.",
+        f"Broadcast complete: <code>{sent}</code> sent, <code>{blocked}</code> blocked, "
+        f"<code>{deleted}</code> deleted, <code>{failed}</code> failed.",
         parse_mode=enums.ParseMode.HTML,
     )
 
@@ -283,31 +319,21 @@ async def ops_callbacks(client: Client, query: CallbackQuery) -> None:
             detail=f"expired={len(expired)} finished={len(finished)}",
         )
         await query.answer(f"Swept {len(expired)} expired, {len(finished)} finished.")
-        if query.message:
-            await query.message.edit_text(
-                await _build_ops_text(client),
-                reply_markup=_ops_keyboard(),
-                parse_mode=enums.ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-        return
-
-    if data == "ops_errors":
+    elif data == "ops_errors":
         errs = get_recent_logs(limit=12, errors_only=True)
         if not errs:
             await query.answer("No recent errors in buffer.", show_alert=True)
             return
-        lines = [f"• <code>{_esc(e.get('ts'), '', 19)}</code> {_esc(e.get('msg'), '', 180)}" for e in errs]
+        lines = [f"* <code>{_esc(e.get('ts'), '', 19)}</code> {_esc(e.get('msg'), '', 180)}" for e in errs]
         if query.message:
             await query.message.reply_text(
-                "<b>⚠️ Recent Errors</b>\n" + "\n".join(lines),
+                "<b>Recent Errors</b>\n" + "\n".join(lines),
                 parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True,
             )
         await query.answer("Posted recent errors.")
         return
-
-    if data == "ops_export":
+    elif data == "ops_export":
         raw_bytes = export_logs_json(limit=200, errors_only=False)
         bio = io.BytesIO(raw_bytes)
         bio.name = "cantarella_logs.json"
@@ -315,14 +341,14 @@ async def ops_callbacks(client: Client, query: CallbackQuery) -> None:
             await query.message.reply_document(bio, caption="Recent Cantarella log export")
         await query.answer("Exported logs.")
         return
-
-    if data == "ops_ttl":
+    elif data == "ops_ttl":
         await ensure_audit_ttl_index(getattr(db, "_client", None), db_name=DB_NAME)
         record_lifecycle("OPS_TTL_ENSURED", f"db={DB_NAME}")
         await query.answer("Audit TTL index verified.", show_alert=True)
         return
+    else:
+        await query.answer("Refreshed.")
 
-    await query.answer("Refreshed.")
     if query.message:
         try:
             await query.message.edit_text(

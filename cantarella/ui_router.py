@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("cantarella.ui_router")
 
-RULE = "━━━━━━━━━━━━━━━━━━━━━━━━"
+RULE = "------------------------"
 RENDER_RAM_MB = float(RENDER_RAM_LIMIT_MB)
 DB_PING_BUDGET_MS = 250.0
 
@@ -155,10 +155,10 @@ def _rail(used: float, total: float, width: int = 10) -> str:
     u = max(0.0, _safe_float(used, 0.0))
     t = _safe_float(total, 0.0)
     if t <= 0:
-        return f"[{'═' * width}]"
+        return f"[{'=' * width}]"
     ratio = max(0.0, min(1.0, u / t))
     filled = round(ratio * width)
-    return f"[{'═' * filled}{'─' * (width - filled)}]"
+    return f"[{'=' * filled}{'-' * (width - filled)}]"
 
 
 def _double_rail(
@@ -178,21 +178,21 @@ def _double_rail(
     s_pct = int(max(0.0, min(1.0, secondary_used / secondary_total)) * 100) if secondary_total > 0 else 0
 
     if primary_total <= 0:
-        p_nums = f"{primary_used:.0f}/∞ {primary_unit}"
+        p_nums = f"{primary_used:.0f}/inf {primary_unit}"
     elif primary_unit in ("MB", "ms"):
         p_nums = f"{primary_used:.1f}/{primary_total:.1f} {primary_unit} ({p_pct}%)"
     else:
         p_nums = f"{int(primary_used)}/{int(primary_total)} {primary_unit} ({p_pct}%)"
 
     if secondary_total <= 0:
-        s_nums = f"{secondary_used:.0f}/∞ {secondary_unit}"
+        s_nums = f"{secondary_used:.0f}/inf {secondary_unit}"
     elif secondary_unit in ("MB", "ms"):
         s_nums = f"{secondary_used:.1f}/{secondary_total:.1f} {secondary_unit} ({s_pct}%)"
     else:
         s_nums = f"{int(secondary_used)}/{int(secondary_total)} {secondary_unit} ({s_pct}%)"
 
-    p_tail = f" · {_esc(primary_extra, '', 40)}" if primary_extra else ""
-    s_tail = f" · {_esc(secondary_extra, '', 40)}" if secondary_extra else ""
+    p_tail = f" . {_esc(primary_extra, fallback='', limit=40)}" if primary_extra else ""
+    s_tail = f" . {_esc(secondary_extra, fallback='', limit=40)}" if secondary_extra else ""
 
     return (
         f"<b>{_esc(primary_label, 'Primary', 16)}:</b> <code>{_rail(primary_used, primary_total)}</code> <code>{_esc(p_nums)}</code>{p_tail}\n"
@@ -364,7 +364,7 @@ def safe_ui(func: Callable) -> Callable:
         except Exception as exc:
             logger.exception("UI handler fault in %s", func.__name__)
             card = (
-                f"<b>🛡️ Safe Fault Recovery</b>\n"
+                f"<b>Safe Fault Recovery</b>\n"
                 f"{RULE}\n"
                 f"<blockquote>"
                 f"<b>What happened:</b> <code>{_esc(type(exc).__name__, 'Error', 48)}</code>\n"
@@ -373,7 +373,7 @@ def safe_ui(func: Callable) -> Callable:
                 f"</blockquote>"
             )
             kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")]]
+                [[InlineKeyboardButton("Home", callback_data="ui:home:0")]]
             )
             if isinstance(event, CallbackQuery):
                 await _safe_answer(event, "Recovered safely.", alert=True)
@@ -448,7 +448,7 @@ def render_transfer_progress(
     fail_cap: int = 200,
     backoff_note: str = "none",
     quarantine_state: str = "CLEAR",
-    filters_summary: str = "URL:ON · @ID:ON",
+    filters_summary: str = "URL:ON . @ID:ON",
     caption_cap: int = 1024,
     thumb_mode: str = "Default",
     cleanup_note: str = "downloads/ temp unlink on finish",
@@ -467,13 +467,13 @@ def render_transfer_progress(
             done_mb = _fmt_mb(done_bytes)
             total_mb = _fmt_mb(total_bytes)
             file_extra = (
-                f"{done_mb:.1f}/{total_mb:.1f} MB · {rate_str} · "
+                f"{done_mb:.1f}/{total_mb:.1f} MB . {rate_str} . "
                 f"ETA {_fmt_eta(done_bytes, total_bytes, speed_bps)}"
             )
         else:
-            file_extra = f"{_esc(media_kind, 'media', 14)} · {rate_str}"
+            file_extra = f"{_esc(media_kind, 'media', 14)} . {rate_str}"
 
-        batch_extra = f"OK {ok_count} · SKIP {skip_count} · FAIL {fail_count}"
+        batch_extra = f"OK {ok_count} . SKIP {skip_count} . FAIL {fail_count}"
         rails = _double_rail(
             "File",
             pct_n,
@@ -496,23 +496,23 @@ def render_transfer_progress(
                 mem_now = 0.0
 
         return (
-            f"<b>📡 Saving Message #{msg_n}</b> — <code>{_esc(state_label, 'IN-FLIGHT', 20)}</code> <i>(every {pace_f:.1f}s)</i>\n"
+            f"<b>Saving Message #{msg_n}</b> - <code>{_esc(state_label, 'IN-FLIGHT', 20)}</code> <i>(every {pace_f:.1f}s)</i>\n"
             f"{RULE}\n"
             f"{rails}\n"
             f"<blockquote>"
-            f"<b>From → To:</b> <code>{_esc(source_ref, 't.me/c/...', 36)}</code> → <code>{_esc(dest_ref, 'DM', 24)}</code>\n"
-            f"<b>Elapsed:</b> <code>{_fmt_elapsed(elapsed_sec)}</code> · <b>RAM:</b> <code>{mem_now:.1f}/{RENDER_RAM_MB:.0f} MB</code>\n"
-            f"<b>Worker Slots:</b> <code>{slot_used}/{slot_cap}</code> · <b>Lease Left:</b> <code>{max(0, _safe_int(lease_left))}s</code>\n"
-            f"<b>Resume Point:</b> <code>{ckpt}</code> · Auto-Resume: <code>{'ON' if resume_enabled else 'OFF'}</code> · Retries: <code>{retry_cur}/{retry_max}</code>\n"
-            f"<b>Caption Rules:</b> <code>{_esc(filters_summary, 'URL:ON · @ID:ON', 44)}</code> · Max <code>{caption_cap}</code> chars · Thumb: <code>{_esc(thumb_mode, 'Default', 12)}</code>\n"
-            f"<b>Safety:</b> Errors <code>{fail_count}/{fail_cap}</code> · Wait <code>{_esc(backoff_note, 'none', 18)}</code> · Vault <code>{_esc(quarantine_state, 'CLEAR', 12)}</code>\n"
+            f"<b>From -&gt; To:</b> <code>{_esc(source_ref, 't.me/c/...', 36)}</code> -&gt; <code>{_esc(dest_ref, 'DM', 24)}</code>\n"
+            f"<b>Elapsed:</b> <code>{_fmt_elapsed(elapsed_sec)}</code> . <b>RAM:</b> <code>{mem_now:.1f}/{RENDER_RAM_MB:.0f} MB</code>\n"
+            f"<b>Worker Slots:</b> <code>{slot_used}/{slot_cap}</code> . <b>Lease Left:</b> <code>{max(0, _safe_int(lease_left))}s</code>\n"
+            f"<b>Resume Point:</b> <code>{ckpt}</code> . Auto-Resume: <code>{'ON' if resume_enabled else 'OFF'}</code> . Retries: <code>{retry_cur}/{retry_max}</code>\n"
+            f"<b>Caption Rules:</b> <code>{_esc(filters_summary, 'URL:ON . @ID:ON', 44)}</code> . Max <code>{caption_cap}</code> chars . Thumb: <code>{_esc(thumb_mode, 'Default', 12)}</code>\n"
+            f"<b>Safety:</b> Errors <code>{fail_count}/{fail_cap}</code> . Wait <code>{_esc(backoff_note, 'none', 18)}</code> . Vault <code>{_esc(quarantine_state, 'CLEAR', 12)}</code>\n"
             f"<b>Disk Cleanup:</b> {_esc(cleanup_note, 'temp files deleted on finish', 48)}"
             f"</blockquote>\n"
-            f"<i>Send /cancel to stop cleanly — already saved items stay safe.</i>"
+            f"<i>Send /cancel to stop cleanly; already saved items stay safe.</i>"
         )[:4000]
     except Exception:
         return (
-            f"<b>📡 Saving Message #{_safe_int(msg_id, 0)}</b> — <code>DEGRADED</code>\n"
+            f"<b>Saving Message #{_safe_int(msg_id, 0)}</b> - <code>DEGRADED</code>\n"
             f"{RULE}\n"
             f"<i>Fallback progress active. Send /cancel to stop cleanly.</i>"
         )
@@ -561,33 +561,33 @@ def _render_home(
     )
 
     text = (
-        f"<b>🏠 Home Dashboard</b> — <code>{'PREMIUM' if is_pro else 'FREE'}</code>\n"
+        f"<b>Home Dashboard</b> - <code>{'PREMIUM' if is_pro else 'FREE'}</code>\n"
         f"{RULE}\n"
         f"Hi <b>{_esc(user_name, 'User', 32)}</b> (ID: <code>{_safe_int(user_id)}</code>)\n\n"
         f"{rails}\n"
         f"<blockquote>"
-        f"<b>Active Jobs:</b> <code>{snap['slots_used']}/{max_concurrent}</code> · <b>Temp Folder:</b> <code>{snap['dl_mb']} MB</code>\n"
+        f"<b>Active Jobs:</b> <code>{snap['slots_used']}/{max_concurrent}</code> . <b>Temp Folder:</b> <code>{snap['dl_mb']} MB</code>\n"
         f"<b>Account Session:</b> {session_label}\n"
-        f"<b>Forward Target:</b> {dump_target} · <b>Thumb:</b> <code>{thumb_s}</code>\n"
-        f"<b>Text Cleanup:</b> Links <code>{url_s}</code> · @Handles <code>{id_s}</code> · <b>Keys:</b> <code>{_key_count()}</code>\n"
+        f"<b>Forward Target:</b> {dump_target} . <b>Thumb:</b> <code>{thumb_s}</code>\n"
+        f"<b>Text Cleanup:</b> Links <code>{url_s}</code> . @Handles <code>{id_s}</code> . <b>Keys:</b> <code>{_key_count()}</code>\n"
         f"<b>Last Batch:</b> <code>{snap['copied']}</code> ok, <code>{snap['skipped']}</code> skip (<code>{snap['hit_rate']}%</code> hit, <code>{snap['last_reason']}</code>)\n"
-        f"<b>Pacing &amp; Floods:</b> <code>{snap['pacing_min']:.0f}-{snap['pacing_max']:.0f}s</code> · <code>{snap['flood_hits']}</code> hits"
+        f"<b>Pacing &amp; Floods:</b> <code>{snap['pacing_min']:.0f}-{snap['pacing_max']:.0f}s</code> . <code>{snap['flood_hits']}</code> hits"
         f"</blockquote>\n"
         f"<i>Send any <code>https://t.me/...</code> link or range (e.g. 100-110) to start.</i>"
     )
 
     rows = [
         [
-            InlineKeyboardButton("🔐 Session & Login", callback_data="ui:session:view"),
-            InlineKeyboardButton("⚙️ Cleanup & Rules", callback_data="ui:settings:view"),
+            InlineKeyboardButton("Session & Login", callback_data="ui:session:view"),
+            InlineKeyboardButton("Cleanup & Rules", callback_data="ui:settings:view"),
         ],
         [
-            InlineKeyboardButton("💎 Quota & Plan", callback_data="ui:plan:view"),
-            InlineKeyboardButton("📘 How It Works", callback_data="ui:help:view"),
+            InlineKeyboardButton("Quota & Plan", callback_data="ui:plan:view"),
+            InlineKeyboardButton("How It Works", callback_data="ui:help:view"),
         ],
     ]
     if is_admin:
-        rows.append([InlineKeyboardButton("🛰️ Server Health & Ops", callback_data="ui:ops:view")])
+        rows.append([InlineKeyboardButton("Server Health & Ops", callback_data="ui:ops:view")])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -602,41 +602,41 @@ def _render_session(doc: dict | None, armed: str | None = None) -> tuple[str, In
         decoded, status = None, "decoder_error"
 
     if quarantined:
-        state_txt = "⛔ Quarantined (paused for safety)"
+        state_txt = "Quarantined (paused for safety)"
     elif decoded:
-        state_txt = "🟢 Connected & readable"
+        state_txt = "Connected & readable"
     elif raw_sess:
-        state_txt = "🟡 Key mismatch (session kept safe)"
+        state_txt = "Key mismatch (session kept safe)"
     else:
-        state_txt = "⚪ Not logged in"
+        state_txt = "Not logged in"
 
     arm_note = (
-        f"\n<b>⚠️ Confirm:</b> Tap again within 20s to switch to <b>{armed.upper()}</b>."
+        f"\n<b>Confirm:</b> Tap again within 20s to switch to <b>{armed.upper()}</b>."
         if armed
         else ""
     )
     text = (
-        f"<b>🔐 Session &amp; Vault</b>\n{RULE}\n"
+        f"<b>Session &amp; Vault</b>\n{RULE}\n"
         f"<blockquote>"
         f"<b>Status:</b> {state_txt}\n"
-        f"<b>Storage Mode:</b> <code>{'Encrypted (enc:)' if enc_pref else 'Standard'}</code> · <b>Keys:</b> <code>{_key_count()}</code>\n"
-        f"<b>Decoder:</b> <code>{_esc(status, 'idle', 24)}</code> · <b>Fingerprint:</b> <code>{_token_fingerprint(raw_sess)}</code>\n"
+        f"<b>Storage Mode:</b> <code>{'Encrypted (enc:)' if enc_pref else 'Standard'}</code> . <b>Keys:</b> <code>{_key_count()}</code>\n"
+        f"<b>Decoder:</b> <code>{_esc(status, 'idle', 24)}</code> . <b>Fingerprint:</b> <code>{_token_fingerprint(raw_sess)}</code>\n"
         f"<b>Quarantine Note:</b> {_esc(doc.get('session_quarantine_reason') or 'None', 'None', 80)}"
         f"</blockquote>{arm_note}"
     )
     swap_cb = "ui:session:std" if enc_pref else "ui:session:enc"
     swap_lbl = (
-        "⚠️ Confirm Standard"
+        "Confirm Standard"
         if armed == "std"
-        else ("⚠️ Confirm Vault" if armed == "enc" else ("⇄ Standard Mode" if enc_pref else "⇄ Vault Encryption"))
+        else ("Confirm Vault" if armed == "enc" else ("Standard Mode" if enc_pref else "Vault Encryption"))
     )
     rows = [[InlineKeyboardButton(swap_lbl, callback_data=swap_cb)]]
     if quarantined:
-        rows.append([InlineKeyboardButton("🩹 Clear Quarantine", callback_data="ui:session:unq")])
+        rows.append([InlineKeyboardButton("Clear Quarantine", callback_data="ui:session:unq")])
     rows.append(
         [
-            InlineKeyboardButton("🔄 Refresh", callback_data="ui:session:view"),
-            InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
+            InlineKeyboardButton("Refresh", callback_data="ui:session:view"),
+            InlineKeyboardButton("Home", callback_data="ui:home:0"),
         ]
     )
     return text, InlineKeyboardMarkup(rows)
@@ -651,11 +651,11 @@ def _render_settings(doc: dict | None) -> tuple[str, InlineKeyboardMarkup]:
     del_n = len(doc.get("delete_words") or [])
     rep_n = len(doc.get("replace_words") or {})
     text = (
-        f"<b>⚙️ Cleanup &amp; Rules</b>\n{RULE}\n"
+        f"<b>Cleanup &amp; Rules</b>\n{RULE}\n"
         f"<blockquote>"
-        f"<b>Remove Links:</b> <code>{'ON' if strip_links else 'OFF'}</code> · <b>Remove @Handles:</b> <code>{'ON' if strip_handles else 'OFF'}</code>\n"
-        f"<b>Thumbnail:</b> <code>{thumb_mode}</code> · <b>Forward To:</b> <code>{dump_chat}</code>\n"
-        f"<b>Word Lists:</b> <code>{del_n}</code> delete rules · <code>{rep_n}</code> replace rules"
+        f"<b>Remove Links:</b> <code>{'ON' if strip_links else 'OFF'}</code> . <b>Remove @Handles:</b> <code>{'ON' if strip_handles else 'OFF'}</code>\n"
+        f"<b>Thumbnail:</b> <code>{thumb_mode}</code> . <b>Forward To:</b> <code>{dump_chat}</code>\n"
+        f"<b>Word Lists:</b> <code>{del_n}</code> delete rules . <code>{rep_n}</code> replace rules"
         f"</blockquote>"
     )
     rows = [
@@ -663,8 +663,8 @@ def _render_settings(doc: dict | None) -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(f"Links: {'ON' if strip_links else 'OFF'}", callback_data="ui:settings:toggle_links"),
             InlineKeyboardButton(f"@Handles: {'ON' if strip_handles else 'OFF'}", callback_data="ui:settings:toggle_handles"),
         ],
-        [InlineKeyboardButton("🖼️ Toggle Thumb Mode", callback_data="ui:settings:toggle_thumb")],
-        [InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")],
+        [InlineKeyboardButton("Toggle Thumb Mode", callback_data="ui:settings:toggle_thumb")],
+        [InlineKeyboardButton("Home", callback_data="ui:home:0")],
     ]
     return text, InlineKeyboardMarkup(rows)
 
@@ -687,14 +687,14 @@ def _render_plan(doc: dict | None, free_limit: int, max_batch: int) -> tuple[str
         secondary_extra="per range",
     )
     text = (
-        f"<b>💎 Quota &amp; Plan</b>\n{RULE}\n{rails}\n"
-        f"<blockquote><b>Tier:</b> <code>{'PREMIUM' if is_pro else 'FREE'}</code> · <b>Expiry:</b> <code>{expiry}</code></blockquote>"
+        f"<b>Quota &amp; Plan</b>\n{RULE}\n{rails}\n"
+        f"<blockquote><b>Tier:</b> <code>{'PREMIUM' if is_pro else 'FREE'}</code> . <b>Expiry:</b> <code>{expiry}</code></blockquote>"
     )
     return text, InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("🔄 Refresh", callback_data="ui:plan:view"),
-                InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
+                InlineKeyboardButton("Refresh", callback_data="ui:plan:view"),
+                InlineKeyboardButton("Home", callback_data="ui:home:0"),
             ]
         ]
     )
@@ -702,14 +702,14 @@ def _render_plan(doc: dict | None, free_limit: int, max_batch: int) -> tuple[str
 
 def _render_help() -> tuple[str, InlineKeyboardMarkup]:
     text = (
-        f"<b>📘 How It Works</b>\n{RULE}\n"
+        f"<b>How It Works</b>\n{RULE}\n"
         "<blockquote>"
         "<b>1. Public posts:</b> Send any <code>https://t.me/...</code> link.\n"
         "<b>2. Private/restricted:</b> Run <code>/login</code>, then send a link or range like <code>100-110</code>.\n"
-        "<b>3. Controls:</b> <code>/session</code> · <code>/settings</code> · <code>/setchat</code> · <code>/myplan</code> · <code>/cancel</code> · <code>/ops</code>"
+        "<b>3. Controls:</b> <code>/session</code> . <code>/settings</code> . <code>/setchat</code> . <code>/myplan</code> . <code>/cancel</code> . <code>/ops</code>"
         "</blockquote>"
     )
-    return text, InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")]])
+    return text, InlineKeyboardMarkup([[InlineKeyboardButton("Home", callback_data="ui:home:0")]])
 
 
 async def _render_ops(
@@ -745,22 +745,22 @@ async def _render_ops(
         ping_val,
         DB_PING_BUDGET_MS,
         "ms",
-        primary_extra=f"RSS {snap['rss_mb']} · /tmp {snap['disk_free_gb']} GB free",
+        primary_extra=f"RSS {snap['rss_mb']} . /tmp {snap['disk_free_gb']} GB free",
         secondary_extra="OK" if latency is not None else "err",
     )
 
     if mode == "analytics":
         text = (
-            f"<b>📈 Render Analytics</b>\n{RULE}\n{rails}\n"
+            f"<b>Render Analytics</b>\n{RULE}\n{rails}\n"
             f"<blockquote>"
-            f"<b>Event Loop Lag:</b> <code>{lag_ms} ms</code> · <b>Downloads:</b> <code>{snap['dl_mb']} MB</code>\n"
-            f"<b>Vault Coverage:</b> <code>{enc_users}/{total_users}</code> ({enc_pct}%) · <b>Quarantined:</b> <code>{q_count}</code>\n"
-            f"<b>Pacing:</b> <code>{snap['pacing_min']:.0f}-{snap['pacing_max']:.0f}s</code> · <b>Flood Hits:</b> <code>{snap['flood_hits']}</code> (last {snap['last_wait']}s)\n"
+            f"<b>Event Loop Lag:</b> <code>{lag_ms} ms</code> . <b>Downloads:</b> <code>{snap['dl_mb']} MB</code>\n"
+            f"<b>Vault Coverage:</b> <code>{enc_users}/{total_users}</code> ({enc_pct}%) . <b>Quarantined:</b> <code>{q_count}</code>\n"
+            f"<b>Pacing:</b> <code>{snap['pacing_min']:.0f}-{snap['pacing_max']:.0f}s</code> . <b>Flood Hits:</b> <code>{snap['flood_hits']}</code> (last {snap['last_wait']}s)\n"
             f"<b>Last Batch:</b> <code>{snap['copied']}</code> ok / <code>{snap['skipped']}</code> skip (<code>{snap['hit_rate']}%</code> hit, <code>{snap['last_reason']}</code>)"
             f"</blockquote>"
         )
         return text, InlineKeyboardMarkup(
-            [[InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]]
+            [[InlineKeyboardButton("Back to Ops", callback_data="ui:ops:view")]]
         )
 
     if mode == "audit" and audit_col is not None:
@@ -768,37 +768,37 @@ async def _render_ops(
             entries = [d async for d in audit_col.find().sort("_id", -1).limit(6)]
             lines = (
                 "\n".join(
-                    f"• <code>{_esc(e.get('action'), 'event', 24)}</code> · "
-                    f"actor <code>{_esc(e.get('actor_id'), '0', 16)}</code> · "
+                    f"* <code>{_esc(e.get('action'), 'event', 24)}</code> . "
+                    f"actor <code>{_esc(e.get('actor_id'), '0', 16)}</code> . "
                     f"target <code>{_esc(e.get('target_id') or '-', '0', 16)}</code>"
                     for e in entries
                 )
-                or "• No recent audit events."
+                or "* No recent audit events."
             )
         except Exception:
-            lines = "• Unable to read audit log."
+            lines = "* Unable to read audit log."
         return (
-            f"<b>🧾 Audit Log (30d TTL)</b>\n{RULE}\n<blockquote>{lines}</blockquote>",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]]),
+            f"<b>Audit Log (30d TTL)</b>\n{RULE}\n<blockquote>{lines}</blockquote>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Back to Ops", callback_data="ui:ops:view")]]),
         )
 
     text = (
-        f"<b>🛰️ Server Health &amp; Ops</b>\n{RULE}\n{rails}\n"
+        f"<b>Server Health &amp; Ops</b>\n{RULE}\n{rails}\n"
         f"<blockquote>"
-        f"<b>Slots:</b> <code>{snap['slots_used']}/{max_concurrent}</code> · <b>Loop Lag:</b> <code>{lag_ms} ms</code>\n"
-        f"<b>Users:</b> <code>{total_users}</code> · <b>Pro:</b> <code>{prem_users}</code> · <b>Vault:</b> <code>{enc_pct}%</code> · <b>Quar:</b> <code>{q_count}</code>"
+        f"<b>Slots:</b> <code>{snap['slots_used']}/{max_concurrent}</code> . <b>Loop Lag:</b> <code>{lag_ms} ms</code>\n"
+        f"<b>Users:</b> <code>{total_users}</code> . <b>Pro:</b> <code>{prem_users}</code> . <b>Vault:</b> <code>{enc_pct}%</code> . <b>Quar:</b> <code>{q_count}</code>"
         f"</blockquote>"
     )
     rows = [
         [
-            InlineKeyboardButton("📈 Analytics", callback_data="ui:ops:analytics"),
-            InlineKeyboardButton("🧹 Sweep Slots", callback_data="ui:ops:sweep"),
+            InlineKeyboardButton("Analytics", callback_data="ui:ops:analytics"),
+            InlineKeyboardButton("Sweep Slots", callback_data="ui:ops:sweep"),
         ],
         [
-            InlineKeyboardButton("🧾 Audit Log", callback_data="ui:ops:audit"),
-            InlineKeyboardButton("🔄 Refresh", callback_data="ui:ops:view"),
+            InlineKeyboardButton("Audit Log", callback_data="ui:ops:audit"),
+            InlineKeyboardButton("Refresh", callback_data="ui:ops:view"),
         ],
-        [InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")],
+        [InlineKeyboardButton("Home", callback_data="ui:home:0")],
     ]
     return text, InlineKeyboardMarkup(rows)
 
