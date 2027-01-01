@@ -11,12 +11,26 @@ services:
         value: 3.12.7
       - key: LOG_LEVEL
         value: INFO
+      - key: RENDER_RAM_LIMIT_MB
+        value: "512"
       - key: MAX_BATCH_RANGE
         value: "50"
+      - key: MAX_CONCURRENT_TRANSFERS
+        value: "1"
       - key: MAX_CONCURRENT
         value: "1"
       - key: FREE_DAILY_LIMIT
         value: "10"
+      - key: BATCH_LEASE_TTL_SEC
+        value: "3600"
+      - key: PROGRESS_MIN_INTERVAL_SEC
+        value: "3.5"
+      - key: DOWNLOADS_DIR
+        value: downloads
+      - key: MAX_TEMP_FILE_MB
+        value: "350"
+      - key: AUDIT_TTL_DAYS
+        value: "30"
       - key: API_ID
         sync: false
       - key: API_HASH
@@ -31,5 +45,13 @@ services:
         sync: false
       - key: DB_NAME
         value: cantarella_bot
+      - key: USERS_COLLECTION
+        value: users
+      - key: AUDIT_COLLECTION
+        value: audit_logs
       - key: SESSION_ENC_KEY
         sync: false
+      - key: LOG_CHANNEL
+        value: "0"
+      - key: ERROR_MESSAGE
+        value: "true"
