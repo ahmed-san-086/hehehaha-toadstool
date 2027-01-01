@@ -6,111 +6,68 @@ import logging
 import os
 from typing import Any
 
-from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+from cryptography.fernet import Fernet, InvalidToken
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("cantarella.session_vault")
 
-ENC_PREFIX = "enc:"
-
-
-def _derive_fernet_key(raw: str) -> bytes:
-    token = (raw or "").strip().encode("utf-8")
-    try:
-        Fernet(token)
-        return token
-    except Exception:
-        digest = hashlib.sha256(token).digest()
-        return base64.urlsafe_b64encode(digest)
+_PREFIX = "enc:"
 
 
-def parse_vault_keys(raw_env: str | None = None) -> list[bytes]:
-    raw = raw_env if raw_env is not None else os.getenv("SESSION_ENC_KEY", "")
+def _parse_keys() -> list[bytes]:
+    raw = (os.getenv("SESSION_ENC_KEY") or "").strip()
     if not raw:
         return []
     keys: list[bytes] = []
-    for part in str(raw).split(","):
-        item = part.strip()
-        if not item:
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
             continue
         try:
-            key = _derive_fernet_key(item)
-            Fernet(key)
-            keys.append(key)
-        except Exception as exc:
-            logger.warning("Skipping invalid vault key entry: %s", exc)
+            Fernet(token.encode("utf-8"))
+            keys.append(token.encode("utf-8"))
+        except Exception:
+            digest = hashlib.sha256(token.encode("utf-8")).digest()
+            keys.append(base64.urlsafe_b64encode(digest))
     return keys
 
 
 def vault_configured() -> bool:
-    return len(parse_vault_keys()) > 0
-
-
-def get_vault() -> MultiFernet | None:
-    keys = parse_vault_keys()
-    if not keys:
-        return None
-    try:
-        return MultiFernet([Fernet(k) for k in keys])
-    except Exception as exc:
-        logger.error("Failed to initialize MultiFernet vault: %s", exc)
-        return None
+    return len(_parse_keys()) > 0
 
 
 def encode_session_for_storage(session_str: str | None, *, encrypt: bool = False) -> str | None:
     if not session_str:
         return None
     raw = str(session_str)
-    if raw.startswith(ENC_PREFIX):
-        if not encrypt:
-            decoded, status = decode_stored_session(raw)
-            if status == "ok" and decoded:
-                return decoded
-            raise RuntimeError(f"Cannot downgrade encrypted session ({status})")
-        return raw
-
     if not encrypt:
-        return raw
-
-    vault = get_vault()
-    if vault is None:
-        raise RuntimeError("SESSION_ENC_KEY is not configured or invalid")
-    token = vault.encrypt(raw.encode("utf-8")).decode("utf-8")
-    return f"{ENC_PREFIX}{token}"
+        return raw.removeprefix(_PREFIX)
+    keys = _parse_keys()
+    if not keys:
+        logger.warning("Session vault encryption requested without SESSION_ENC_KEY; storing plaintext.")
+        return raw.removeprefix(_PREFIX)
+    plain = raw.removeprefix(_PREFIX).encode("utf-8")
+    token = Fernet(keys[0]).encrypt(plain).decode("utf-8")
+    return f"{_PREFIX}{token}"
 
 
 def decode_stored_session(stored: Any) -> tuple[str | None, str]:
     if not stored:
         return None, "empty"
     raw = str(stored)
-    if not raw.startswith(ENC_PREFIX):
-        return raw, "plain"
-
-    payload = raw[len(ENC_PREFIX) :].encode("utf-8")
-    vault = get_vault()
-    if vault is None:
+    if not raw.startswith(_PREFIX):
+        return raw, "plaintext"
+    keys = _parse_keys()
+    if not keys:
         return None, "missing_key"
-    try:
-        plain = vault.decrypt(payload).decode("utf-8")
-        return plain, "ok"
-    except InvalidToken:
-        return None, "key_mismatch"
-    except Exception:
-        return None, "decrypt_error"
-
-
-def rotate_stored_session(stored: Any) -> tuple[str | None, str]:
-    if not stored:
-        return None, "empty"
-    raw = str(stored)
-    if not raw.startswith(ENC_PREFIX):
-        return raw, "plain"
-    vault = get_vault()
-    if vault is None:
-        return None, "missing_key"
-    try:
-        rotated = vault.rotate(raw[len(ENC_PREFIX) :].encode("utf-8")).decode("utf-8")
-        return f"{ENC_PREFIX}{rotated}", "rotated"
-    except InvalidToken:
-        return None, "key_mismatch"
-    except Exception:
-        return None, "rotate_error"
+    payload = raw[len(_PREFIX) :].encode("utf-8")
+    for idx, key in enumerate(keys):
+        try:
+            plain = Fernet(key).decrypt(payload).decode("utf-8")
+            status = "decrypted" if idx == 0 else f"rotated_key_{idx}"
+            return plain, status
+        except InvalidToken:
+            continue
+        except Exception as exc:
+            logger.debug("Session vault decrypt error on key[%s]: %s", idx, exc)
+            continue
+    return None, "invalid_token"

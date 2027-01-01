@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import html
@@ -24,15 +25,16 @@ from cantarella.session_vault import (
     encode_session_for_storage,
     vault_configured,
 )
+from config import DB_NAME, RENDER_RAM_LIMIT_MB
 from database.db_reliability import ping_db_ms, record_audit
 
 if TYPE_CHECKING:
     from cantarella.batch_runtime import BatchCoordinator
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("cantarella.ui_router")
 
 RULE = "━━━━━━━━━━━━━━━━━━━━━━━━"
-RENDER_RAM_MB = 512.0
+RENDER_RAM_MB = float(RENDER_RAM_LIMIT_MB)
 DB_PING_BUDGET_MS = 250.0
 
 _LAST_TAP: dict[tuple[int, str], float] = {}
@@ -318,7 +320,10 @@ async def _safe_edit(
         f"{clipped}||{_kb_sig(kb)}".encode("utf-8", "ignore"),
         digest_size=8,
     ).hexdigest()
-    msg_key = (_safe_int(getattr(getattr(message, "chat", None), "id", 0)), _safe_int(getattr(message, "id", 0)))
+    msg_key = (
+        _safe_int(getattr(getattr(message, "chat", None), "id", 0)),
+        _safe_int(getattr(message, "id", 0)),
+    )
     if _LAST_HASH.get(msg_key) == sig:
         return
     try:
@@ -394,6 +399,27 @@ def _is_admin(user_id: int, admins: set[int], owner_id: int) -> bool:
         return False
 
 
+async def _set_user_fields(
+    users_col: Any,
+    uid: int,
+    fields: dict[str, Any],
+    *,
+    upsert: bool = False,
+) -> None:
+    if users_col is None:
+        return
+    uid_int = int(uid)
+    res = await users_col.update_one({"id": uid_int}, {"$set": fields})
+    if getattr(res, "matched_count", 0) == 0:
+        res2 = await users_col.update_one({"user_id": uid_int}, {"$set": fields})
+        if getattr(res2, "matched_count", 0) == 0 and upsert:
+            await users_col.update_one(
+                {"id": uid_int},
+                {"$setOnInsert": {"id": uid_int, "user_id": uid_int, **fields}},
+                upsert=True,
+            )
+
+
 def render_transfer_progress(
     done: int,
     total: int,
@@ -440,7 +466,10 @@ def render_transfer_progress(
         if _safe_float(total_bytes, 0.0) > 0:
             done_mb = _fmt_mb(done_bytes)
             total_mb = _fmt_mb(total_bytes)
-            file_extra = f"{done_mb:.1f}/{total_mb:.1f} MB · {rate_str} · ETA {_fmt_eta(done_bytes, total_bytes, speed_bps)}"
+            file_extra = (
+                f"{done_mb:.1f}/{total_mb:.1f} MB · {rate_str} · "
+                f"ETA {_fmt_eta(done_bytes, total_bytes, speed_bps)}"
+            )
         else:
             file_extra = f"{_esc(media_kind, 'media', 14)} · {rate_str}"
 
@@ -604,10 +633,12 @@ def _render_session(doc: dict | None, armed: str | None = None) -> tuple[str, In
     rows = [[InlineKeyboardButton(swap_lbl, callback_data=swap_cb)]]
     if quarantined:
         rows.append([InlineKeyboardButton("🩹 Clear Quarantine", callback_data="ui:session:unq")])
-    rows.append([
-        InlineKeyboardButton("🔄 Refresh", callback_data="ui:session:view"),
-        InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
-    ])
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data="ui:session:view"),
+            InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
+        ]
+    )
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -659,12 +690,14 @@ def _render_plan(doc: dict | None, free_limit: int, max_batch: int) -> tuple[str
         f"<b>💎 Quota &amp; Plan</b>\n{RULE}\n{rails}\n"
         f"<blockquote><b>Tier:</b> <code>{'PREMIUM' if is_pro else 'FREE'}</code> · <b>Expiry:</b> <code>{expiry}</code></blockquote>"
     )
-    return text, InlineKeyboardMarkup([
+    return text, InlineKeyboardMarkup(
         [
-            InlineKeyboardButton("🔄 Refresh", callback_data="ui:plan:view"),
-            InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
+            [
+                InlineKeyboardButton("🔄 Refresh", callback_data="ui:plan:view"),
+                InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
+            ]
         ]
-    ])
+    )
 
 
 def _render_help() -> tuple[str, InlineKeyboardMarkup]:
@@ -726,17 +759,22 @@ async def _render_ops(
             f"<b>Last Batch:</b> <code>{snap['copied']}</code> ok / <code>{snap['skipped']}</code> skip (<code>{snap['hit_rate']}%</code> hit, <code>{snap['last_reason']}</code>)"
             f"</blockquote>"
         )
-        return text, InlineKeyboardMarkup([
-            [InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]
-        ])
+        return text, InlineKeyboardMarkup(
+            [[InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]]
+        )
 
     if mode == "audit" and audit_col is not None:
         try:
             entries = [d async for d in audit_col.find().sort("_id", -1).limit(6)]
-            lines = "\n".join(
-                f"• <code>{_esc(e.get('action'), 'event', 24)}</code> · actor <code>{_esc(e.get('actor_id'), '0', 16)}</code> · target <code>{_esc(e.get('target_id') or '-', '0', 16)}</code>"
-                for e in entries
-            ) or "• No recent audit events."
+            lines = (
+                "\n".join(
+                    f"• <code>{_esc(e.get('action'), 'event', 24)}</code> · "
+                    f"actor <code>{_esc(e.get('actor_id'), '0', 16)}</code> · "
+                    f"target <code>{_esc(e.get('target_id') or '-', '0', 16)}</code>"
+                    for e in entries
+                )
+                or "• No recent audit events."
+            )
         except Exception:
             lines = "• Unable to read audit log."
         return (
@@ -783,18 +821,21 @@ def register_ui_handlers(
     async def _load_user(uid: int) -> dict[str, Any]:
         try:
             if users_col is None:
-                return {"id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
+                return {"id": uid, "user_id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
             doc = await users_col.find_one({"id": uid})
+            if doc is None:
+                doc = await users_col.find_one({"user_id": uid})
             if not doc:
-                doc = {"id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
+                doc = {"id": uid, "user_id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
                 await users_col.update_one({"id": uid}, {"$setOnInsert": doc}, upsert=True)
             return doc
         except Exception:
-            return {"id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
+            return {"id": uid, "user_id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
 
     @app.on_message(
         filters.private
-        & filters.command(["start", "help", "session", "settings", "myplan", "premium", "ops"])
+        & filters.command(["start", "help", "session", "settings", "myplan", "premium"]),
+        group=1,
     )
     @safe_ui
     async def ui_command_router(client: Client, message: Message) -> None:
@@ -816,17 +857,17 @@ def register_ui_handlers(
             text, kb = _render_settings(doc)
         elif cmd in ("myplan", "premium"):
             text, kb = _render_plan(doc, free_limit, max_batch)
-        elif cmd == "ops":
-            if not is_adm:
-                await message.reply_text("⛔ Admin access required.")
-                return
-            text, kb = await _render_ops(db_client, users_col, audit_col, coordinator, max_concurrent)
         else:
             text, kb = _render_home(user.first_name or "User", doc, coordinator, max_concurrent, free_limit, is_adm, uid)
 
-        await message.reply_text(text, reply_markup=kb, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=True)
+        await message.reply_text(
+            text,
+            reply_markup=kb,
+            parse_mode=enums.ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
 
-    @app.on_callback_query(filters.regex(r"^ui:"))
+    @app.on_callback_query(filters.regex(r"^ui:"), group=1)
     @safe_ui
     async def ui_callback_router(client: Client, query: CallbackQuery) -> None:
         user = query.from_user
@@ -862,15 +903,21 @@ def register_ui_handlers(
                     await _safe_answer(query, "Tap again within 20s to confirm.")
                 else:
                     plain, _ = decode_stored_session(doc.get("session"))
-                    new_stored = encode_session_for_storage(plain, encrypt=target_enc) if plain else doc.get("session")
-                    if users_col is not None:
-                        await users_col.update_one({"id": uid}, {"$set": {"encrypt_session": target_enc, "session": new_stored}})
+                    new_stored = (
+                        encode_session_for_storage(plain, encrypt=target_enc)
+                        if plain
+                        else doc.get("session")
+                    )
+                    await _set_user_fields(users_col, uid, {"encrypt_session": target_enc, "session": new_stored})
                     doc["encrypt_session"] = target_enc
                     doc["session"] = new_stored
                     await _safe_answer(query, f"Switched to {'Encrypted' if target_enc else 'Standard'}.")
             elif action == "unq":
-                if users_col is not None:
-                    await users_col.update_one({"id": uid}, {"$set": {"session_quarantined": False, "session_quarantine_reason": None}})
+                await _set_user_fields(
+                    users_col,
+                    uid,
+                    {"session_quarantined": False, "session_quarantine_reason": None},
+                )
                 doc["session_quarantined"] = False
                 doc["session_quarantine_reason"] = None
                 await _safe_answer(query, "Quarantine cleared.")
@@ -881,12 +928,14 @@ def register_ui_handlers(
             field_map = {
                 "toggle_links": ("strip_links", not bool(doc.get("strip_links", True))),
                 "toggle_handles": ("strip_handles", not bool(doc.get("strip_handles", True))),
-                "toggle_thumb": ("thumb_mode", "Custom" if doc.get("thumb_mode", "Default") == "Default" else "Default"),
+                "toggle_thumb": (
+                    "thumb_mode",
+                    "Custom" if doc.get("thumb_mode", "Default") == "Default" else "Default",
+                ),
             }
             if action in field_map:
                 field, val = field_map[action]
-                if users_col is not None:
-                    await users_col.update_one({"id": uid}, {"$set": {field: val}})
+                await _set_user_fields(users_col, uid, {field: val})
                 doc[field] = val
                 await _safe_answer(query, "Setting saved.")
             else:
@@ -905,7 +954,13 @@ def register_ui_handlers(
                 if coordinator is not None and hasattr(coordinator, "sweep_stale"):
                     cleared, _ = coordinator.sweep_stale()
                 if db_client is not None and hasattr(db_client, "command"):
-                    await record_audit(db_client, actor_id=uid, action="ops_sweep", detail=f"cleared={len(cleared)}")
+                    await record_audit(
+                        db_client,
+                        actor_id=uid,
+                        action="ops_sweep",
+                        detail=f"cleared={len(cleared)}",
+                        db_name=DB_NAME,
+                    )
                 await _safe_answer(query, f"Swept {len(cleared)} stale slots.")
             elif action == "audit":
                 mode = "audit"

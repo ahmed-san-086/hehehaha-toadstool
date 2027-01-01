@@ -1,934 +1,276 @@
+from __future__ import annotations
+
 import asyncio
-import datetime
-import html
+import logging
 import os
-import random
 import shutil
 import time
-from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Awaitable, Callable
 
 from pyrogram import Client, enums, filters
-from pyrogram.errors import (
-    AuthKeyUnregistered,
-    FloodWait,
-    UserDeactivated,
-    UserDeactivatedBan,
-)
-from pyrogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    InputMediaPhoto,
-    Message,
-)
+from pyrogram.types import Message
 
-from cantarella.batch_runtime import BatchCoordinator
-from cantarella.caption_presets import apply_caption_preset
-from config import API_HASH, API_ID, LOG_CHANNEL
+from cantarella.batch_runtime import (
+    DEFAULT_PACING_KEY,
+    PACING_PRESETS,
+    normalize_pacing_key,
+    pacing_label,
+    wait_random_pacing,
+)
+from cantarella.log_buffer import record_lifecycle
+from config import DOWNLOADS_DIR, MAX_TEMP_FILE_MB
 from database.db import db
-from logger import LOGGER
 
-logger = LOGGER(__name__)
-COORDINATOR = BatchCoordinator(max_concurrent=1)
-if not hasattr(COORDINATOR, "io_sem"):
-    COORDINATOR.io_sem = asyncio.Semaphore(1)
-if not hasattr(COORDINATOR, "register_task"):
-    COORDINATOR.register_task = lambda uid, task: COORDINATOR.acquire(uid, f"task:{id(task)}")
-if not hasattr(COORDINATOR, "release_task"):
-    COORDINATOR.release_task = lambda uid: COORDINATOR.release(uid)
+logger = logging.getLogger("cantarella.start")
 
-SUBSCRIPTION = os.environ.get("SUBSCRIPTION", "https://graph.org/file/242b7f1b52743938d81f1.jpg")
-START_IMAGE_FALLBACK = os.environ.get("START_IMAGE_FALLBACK", "https://i.postimg.cc/kX9tjGXP/16.png")
-FREE_LIMIT_SIZE = 2 * 1024 * 1024 * 1024
-MAX_BATCH_RANGE = int(os.environ.get("MAX_BATCH_RANGE", "50"))
-MAX_CONSECUTIVE_MISSES = 5
-BLOCKED_EXTENSIONS = {".exe", ".bat", ".cmd", ".scr", ".msi", ".apk", ".sh"}
-UPI_ID = os.environ.get("UPI_ID", "your_upi@oksbi")
-QR_CODE = os.environ.get("QR_CODE", "https://graph.org/file/242b7f1b52743938d81f1.jpg")
-REACTIONS = [
-    "👍", "❤️", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬",
-    "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡", "🥱",
-    "🥴", "😍", "🐳", "❤️‍🔥", "🌚", "🌭", "💯", "🤣", "⚡", "🍌",
-    "🏆", "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈", "😴",
-    "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇", "😨", "🤝",
-    "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿", "🆒",
-    "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂️", "🤷‍♀️",
-    "😡",
-]
+ACTIVE_TASKS: dict[int, asyncio.Task[Any]] = {}
+CANCEL_FLAGS: set[int] = set()
 
-dev_text = "Owner: @urr_sanji"
-channels_text = "Channel: @urr_sanji — stay updated for releases."
+MAX_BATCH_RANGE = max(1, int((os.environ.get("MAX_BATCH_RANGE") or "50").strip() or 50))
+FREE_DAILY_LIMIT = max(1, int((os.environ.get("FREE_DAILY_LIMIT") or "10").strip() or 10))
 
-
-def _resolve_log_channel():
-    if not LOG_CHANNEL:
-        return None
-    try:
-        return int(LOG_CHANNEL)
-    except (TypeError, ValueError):
-        return LOG_CHANNEL
-
-
-def _esc(val, fallback: str = "", limit: int = 160) -> str:
-    try:
-        raw = fallback if val is None else str(val)
-        return html.escape(raw.replace("\r", " ").replace("\n", " ").strip()[:limit])
-    except Exception:
-        return html.escape(fallback)
-
-
-class batch_temp(object):
-    IS_BATCH = {}
-    ACTIVE_TASKS = {}
-    PACING = {"min_delay": 10.0, "max_delay": 15.0}
-    FLOOD_STATS = {"hits": 0, "last_wait": 0.0}
-    LOG_MODE = "header+copy"
-    RECENT_KEYS = deque(maxlen=500)
-    LAST_BATCH = {
-        "user_id": None,
-        "fetched": 0,
-        "copied": 0,
-        "skipped": 0,
-        "reason": "none",
-    }
-
-
-def _seen_recently(key: tuple) -> bool:
-    if key in batch_temp.RECENT_KEYS:
-        return True
-    batch_temp.RECENT_KEYS.append(key)
-    return False
-
-
-async def apply_text_filters(user_id: int, text: str, meta: dict[str, str] | None = None) -> str:
-    if not text:
-        return ""
-    out = text
-    try:
-        del_words = await db.get_delete_words(user_id) or []
-        for w in del_words:
-            if w:
-                out = out.replace(w, "")
-        repl_words = await db.get_replace_words(user_id) or {}
-        word_pairs = [(k, str(v)) for k, v in repl_words.items() if k]
-        out = apply_caption_preset(
-            out,
-            meta=meta or {"chat_title": "", "msg_id": "", "date": "", "ext": ""},
-            strip_handles=False,
-            strip_links=False,
-            word_replacements=word_pairs,
-        )
-    except Exception:
-        pass
-    return out.strip()
-
-
-def parse_tme_range(text: str):
-    try:
-        parts = text.strip().split("/")
-        if len(parts) < 5 or "https://t.me/" not in text:
-            return None
-        tail = parts[-1].split("?")[0]
-        rng = tail.split("-")
-        from_id = int(rng[0].strip())
-        to_id = int(rng[1].strip()) if len(rng) > 1 else from_id
-        if to_id < from_id:
-            from_id, to_id = to_id, from_id
-        is_private = "https://t.me/c/" in text
-        is_batch = "https://t.me/b/" in text
-        if is_private:
-            chat_target = int("-100" + parts[4])
-            mode = "private"
-        elif is_batch:
-            chat_target = parts[4]
-            mode = "batch"
-        else:
-            chat_target = parts[3]
-            mode = "public"
-        return mode, chat_target, from_id, to_id
-    except Exception:
-        return None
-
-
-_MEDIA_LOG_FILTER = (
-    filters.private
-    & ~filters.service
-    & (
-        filters.document
-        | filters.video
-        | filters.audio
-        | filters.photo
-        | filters.animation
-        | filters.voice
-        | filters.video_note
-    )
+_default_low, _default_high = PACING_PRESETS[DEFAULT_PACING_KEY]
+batch_temp = SimpleNamespace(
+    PACING={"min_delay": _default_low, "max_delay": _default_high},
+    FLOOD_STATS={"hits": 0, "last_wait": 0.0},
+    LAST_BATCH={"copied": 0, "skipped": 0, "fetched": 0, "reason": "none"},
 )
 
+ItemProcessor = Callable[[int, int, int], Awaitable[Any]]
 
-@Client.on_message(_MEDIA_LOG_FILTER, group=2)
-async def auto_log_user_upload(client: Client, message: Message):
-    target_log = _resolve_log_channel()
-    if not target_log or not message.from_user:
-        return
-    mode = batch_temp.LOG_MODE
-    user = message.from_user
-    group_tag = f" | Album <code>{_esc(message.media_group_id)}</code>" if message.media_group_id else ""
-    header = (
-        "<b>User Upload Log</b>\n"
-        f"• <b>User:</b> {user.mention} (<code>{user.id}</code>)\n"
-        f"• <b>Msg ID:</b> <code>{message.id}</code>{group_tag}"
-    )
+
+def _get_coordinator(client: Client) -> Any:
+    coord = getattr(client, "coordinator", None)
+    if coord is not None:
+        return coord
     try:
-        if mode == "meta-only":
-            await client.send_message(target_log, header, parse_mode=enums.ParseMode.HTML)
-        elif mode == "copy-only":
-            await client.copy_message(target_log, message.chat.id, message.id)
-        else:
-            await client.send_message(target_log, header, parse_mode=enums.ParseMode.HTML)
-            await client.copy_message(target_log, message.chat.id, message.id)
-    except Exception as e:
-        logger.warning(f"Auto log copy failed for {user.id}: {e}")
+        import bot as bot_mod
+
+        return getattr(bot_mod, "coordinator", None)
+    except Exception:
+        return None
 
 
-class script(object):
-    START_TXT = """<b>Hello {},</b>
-<b>I am <a href=https://t.me/{}>{}</a></b>
-<i>Restricted Content Saver Bot.</i>
-<blockquote><b>Status:</b> Online
-<b>Mode:</b> Controlled Low-RAM Processing
-<b>Anti-Ban:</b> Paced Session Guard</blockquote>
-"""
-    HELP_TXT = """<b>Help &amp; User Guide</b>
-<blockquote><b>1. Public Channels</b>
-Send any post link directly (for example, <code>https://t.me/channel/123</code>).</blockquote>
-<blockquote><b>2. Private / Restricted Channels</b>
-Run <code>/login</code> to connect your Telegram account (<code>/session</code> to manage Vault encryption), then send a link or range like <code>100-105</code>.</blockquote>
-<blockquote><b>Free User Limits</b>
-<b>Daily Quota:</b> 10 saves / 24 hours
-<b>File Size Cap:</b> 2 GB maximum</blockquote>
-"""
-    ABOUT_TXT = """<b>About This Bot</b>
-<blockquote><b>Bot:</b> <a href=https://t.me/urr_sanji>Saver Bot</a>
-<b>Owner:</b> <a href=https://t.me/urr_sanji>Aasif Ahmed</a>
-<b>Library:</b> Pyrofork Async
-<b>Database:</b> MongoDB Atlas</blockquote>
-"""
-    PREMIUM_TEXT = """<b>Premium Membership Plans</b>
-<b>UPI ID:</b> <code>{}</code>
-<b>QR Code:</b> <a href='{}'>Scan to Pay</a>
-<i>Send payment proof to @urr_sanji for activation.</i>
-"""
-    PROGRESS_BAR = """<b>Processing Task</b>
-<blockquote>
-<b>Bar:</b> <code>{bar}</code> {percentage:.1f}%
-<b>Speed:</b> <code>{speed}/s</code>
-<b>Size:</b> <code>{current}</code> / <code>{total}</code>
-<b>Elapsed:</b> <code>{elapsed}</code> · <b>ETA:</b> <code>{eta}</code>
-</blockquote>
-"""
-    CAPTION = ""
-    LIMIT_REACHED = """<b>Daily Limit Exceeded</b>
-Your 10 free saves for today have been used.
-"""
-    SIZE_LIMIT = """<b>File Size Exceeded</b>
-Free tier is limited to 2 GB per file.
-"""
+def is_batch_cancelled(user_id: int) -> bool:
+    uid = int(user_id)
+    task = ACTIVE_TASKS.get(uid)
+    return uid in CANCEL_FLAGS or (task is not None and task.cancelled())
 
 
-def humanbytes(size):
-    if not size:
-        return "0B"
-    power = 2**10
-    n = 0
-    units = {0: " ", 1: "K", 2: "M", 3: "G", 4: "T"}
-    while size > power and n < 4:
-        size /= power
-        n += 1
-    return f"{round(size, 2)} {units[n]}B"
-
-
-def TimeFormatter(milliseconds: int) -> str:
-    seconds, _ = divmod(max(0, int(milliseconds)), 1000)
-    minutes, seconds = divmod(seconds, 60)
-    hours, minutes = divmod(minutes, 60)
-    days, hours = divmod(hours, 24)
-    parts = []
-    if days:
-        parts.append(f"{days}d")
-    if hours:
-        parts.append(f"{hours}h")
-    if minutes:
-        parts.append(f"{minutes}m")
-    if seconds or not parts:
-        parts.append(f"{seconds}s")
-    return ", ".join(parts)
-
-
-class SessionDeadError(Exception):
-    pass
-
-
-def get_message_type(msg):
-    if getattr(msg, "document", None):
-        return "Document"
-    if getattr(msg, "video", None):
-        return "Video"
-    if getattr(msg, "photo", None):
-        return "Photo"
-    if getattr(msg, "audio", None):
-        return "Audio"
-    if getattr(msg, "text", None):
-        return "Text"
-    return None
-
-
-def _get_media_size(msg, msg_type: str) -> int:
-    if msg_type == "Document" and msg.document:
-        return int(msg.document.file_size or 0)
-    if msg_type == "Video" and msg.video:
-        return int(msg.video.file_size or 0)
-    if msg_type == "Audio" and msg.audio:
-        return int(msg.audio.file_size or 0)
-    return 0
-
-
-def _is_blocked_file(msg, msg_type: str) -> bool:
-    if msg_type != "Document" or not msg.document or not msg.document.file_name:
-        return False
-    return os.path.splitext(msg.document.file_name.lower())[1] in BLOCKED_EXTENSIONS
-
-
-def _safe_remove(path: str):
-    try:
-        if path and os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
-def _safe_rmtree(path: str):
-    try:
-        if path and os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
-    except OSError:
-        pass
-
-
-async def downstatus(client, statusfile, message, chat):
-    while not os.path.exists(statusfile):
-        await asyncio.sleep(3)
-    while os.path.exists(statusfile):
-        try:
-            with open(statusfile, "r", encoding="utf-8") as downread:
-                txt = downread.read()
-            await client.edit_message_text(chat, message.id, txt, parse_mode=enums.ParseMode.HTML)
-            await asyncio.sleep(5)
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            await asyncio.sleep(5)
-
-
-async def upstatus(client, statusfile, message, chat):
-    while not os.path.exists(statusfile):
-        await asyncio.sleep(3)
-    while os.path.exists(statusfile):
-        try:
-            with open(statusfile, "r", encoding="utf-8") as upread:
-                txt = upread.read()
-            await client.edit_message_text(chat, message.id, txt, parse_mode=enums.ParseMode.HTML)
-            await asyncio.sleep(5)
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            await asyncio.sleep(5)
-
-
-def progress(current, total, message, kind):
-    uid = getattr(getattr(message, "from_user", None), "id", None)
-    if uid is not None and batch_temp.IS_BATCH.get(uid):
-        raise Exception("Cancelled")
-    if not hasattr(progress, "cache"):
-        progress.cache = {}
-    if not hasattr(progress, "start_time"):
-        progress.start_time = {}
-
-    now = time.time()
-    task_id = f"{message.id}{kind}"
-    last_time = progress.cache.get(task_id, 0)
-    if task_id not in progress.start_time:
-        progress.start_time[task_id] = now
-
-    if (now - last_time) > 5 or current == total:
-        try:
-            percentage = (current * 100 / total) if total else 0.0
-            elapsed = now - progress.start_time[task_id]
-            speed = (current / elapsed) if elapsed > 0 else 0.0
-            eta = ((total - current) / speed) if speed > 0 else 0.0
-            filled = round((max(0.0, min(100.0, percentage)) / 100.0) * 12)
-            bar = f"[{'═' * filled}{'─' * (12 - filled)}]"
-            status = script.PROGRESS_BAR.format(
-                bar=bar,
-                percentage=percentage,
-                current=humanbytes(current),
-                total=humanbytes(total),
-                speed=humanbytes(speed),
-                elapsed=TimeFormatter(elapsed * 1000),
-                eta=TimeFormatter(eta * 1000),
-            )
-            with open(f"{message.id}{kind}status.txt", "w", encoding="utf-8") as fileup:
-                fileup.write(status)
-            progress.cache[task_id] = now
-            if current == total:
-                progress.start_time.pop(task_id, None)
-                progress.cache.pop(task_id, None)
-        except Exception:
-            pass
-
-
-async def _forward_to_dump(client: Client, user_id: int, sent_msg: Message | None):
-    if not sent_msg:
-        return
-    try:
-        dump_chat = await db.get_dump_chat(user_id)
-        if not dump_chat:
-            return
-        await sent_msg.copy(chat_id=int(dump_chat))
-    except Exception as e:
-        logger.warning(f"Dump chat copy failed for user {user_id}: {e}")
-
-
-async def _safe_fetch_message(acc: Client, user_id: int, chat_target, msgid: int):
-    for _ in range(3):
-        try:
-            return await acc.get_messages(chat_target, msgid)
-        except FloodWait as e:
-            wait_s = float(getattr(e, "value", 30)) + random.uniform(5.0, 15.0)
-            batch_temp.FLOOD_STATS["hits"] += 1
-            batch_temp.FLOOD_STATS["last_wait"] = round(wait_s, 1)
-            if batch_temp.PACING["max_delay"] < 20.0:
-                batch_temp.PACING["min_delay"] = 15.0
-                batch_temp.PACING["max_delay"] = 25.0
-            await asyncio.sleep(wait_s)
-        except (AuthKeyUnregistered, UserDeactivated, UserDeactivatedBan) as e:
+def cleanup_user_downloads(user_id: int, base_dir: str = DOWNLOADS_DIR) -> int:
+    """Remove per-user staging directory under downloads/ to protect 512 MB RAM/disk."""
+    uid = int(user_id)
+    root = Path(base_dir or "downloads").resolve()
+    target = (root / f"u_{uid}").resolve()
+    if root not in target.parents or not target.exists():
+        return 0
+    removed = 0
+    for item in target.rglob("*"):
+        if item.is_file() or item.is_symlink():
             try:
-                await db.quarantine_session(user_id, e)
-            except Exception:
+                removed += item.stat().st_size
+            except OSError:
                 pass
-            raise SessionDeadError(str(e)) from e
-        except Exception as e:
-            logger.error(f"Error fetching message {chat_target}/{msgid}: {e}")
-            await asyncio.sleep(random.uniform(3.0, 7.0))
-    return None
-
-
-@Client.on_message(filters.command(["plan"]))
-async def send_plan(client: Client, message: Message):
     try:
-        buttons = [
-            [InlineKeyboardButton("Send Payment Proof", url="https://t.me/urr_sanji")],
-            [InlineKeyboardButton("Close", callback_data="start_close_btn")],
-        ]
-        await client.send_photo(
-            message.chat.id,
-            SUBSCRIPTION,
-            caption=script.PREMIUM_TEXT.format(_esc(UPI_ID), _esc(QR_CODE)),
-            reply_markup=InlineKeyboardMarkup(buttons),
-            parse_mode=enums.ParseMode.HTML,
-        )
-    except Exception as e:
-        logger.warning(f"/plan failed: {e}")
+        shutil.rmtree(target, ignore_errors=True)
+    except OSError as exc:
+        logger.warning("Failed to clean downloads for uid=%s: %s", uid, exc)
+    return removed
 
 
-@Client.on_message(filters.command(["cancel"]))
-async def send_cancel(client: Client, message: Message):
-    uid = message.from_user.id
-    batch_temp.IS_BATCH[uid] = True
-    task = batch_temp.ACTIVE_TASKS.get(uid)
-    if task and not task.done():
-        task.cancel()
-    try:
-        COORDINATOR.release_task(uid)
-    except Exception:
-        pass
-    try:
-        await message.reply_text("Batch cancelled. Saved checkpoints are safe.")
-    except Exception:
-        pass
+def verify_downloaded_file(file_path: str | os.PathLike[str], *, min_bytes: int = 1) -> int:
+    """Verify file exists, meets minimum byte threshold, and stays within temp budget."""
+    path = Path(file_path)
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Downloaded file missing: {path}")
+    size = path.stat().st_size
+    if size < min_bytes:
+        raise ValueError(f"Truncated or empty file ({size} bytes): {path}")
+    max_bytes = int(float(MAX_TEMP_FILE_MB) * 1024 * 1024)
+    if size > max_bytes:
+        raise ValueError(f"File exceeds MAX_TEMP_FILE_MB ({size} > {max_bytes}): {path}")
+    return size
 
 
-async def settings_panel(client, callback_query):
-    user_id = callback_query.from_user.id
-    is_premium = await db.check_premium(user_id)
-    meta = await db.get_session_meta(user_id)
-    badge = "Premium Member" if is_premium else "Free User"
-    vault_lbl = "Vault Encrypted" if meta.get("encrypt_session") else "Standard"
-    buttons = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Commands List", callback_data="cmd_list_btn")],
-        [InlineKeyboardButton("Usage Stats", callback_data="user_stats_btn")],
-        [InlineKeyboardButton("Dump Chat", callback_data="dump_chat_btn")],
-        [
-            InlineKeyboardButton("Thumbnail", callback_data="thumb_btn"),
-            InlineKeyboardButton("Caption", callback_data="caption_btn"),
-        ],
-        [InlineKeyboardButton("Back to Home", callback_data="start_btn")],
-    ])
-    text = (
-        "<b>Settings Dashboard</b>\n\n"
-        f"<b>Account:</b> {badge}\n"
-        f"<b>Session Mode:</b> <code>{vault_lbl}</code>\n"
-        f"<b>User ID:</b> <code>{user_id}</code>"
-    )
-    try:
-        await callback_query.edit_message_caption(
-            caption=text,
-            reply_markup=buttons,
-            parse_mode=enums.ParseMode.HTML,
-        )
-    except Exception:
-        await callback_query.message.reply_text(text, reply_markup=buttons, parse_mode=enums.ParseMode.HTML)
+def record_flood_wait(wait_seconds: float) -> None:
+    sec = max(0.0, float(wait_seconds))
+    batch_temp.FLOOD_STATS["hits"] = int(batch_temp.FLOOD_STATS.get("hits", 0)) + 1
+    batch_temp.FLOOD_STATS["last_wait"] = round(sec, 2)
 
 
-@Client.on_message(filters.text & filters.private & ~filters.regex("^/"))
-async def save(client: Client, message: Message):
-    if "https://t.me/" not in message.text:
+async def get_user_pacing_key(user_id: int) -> str:
+    uid = int(user_id)
+    doc = await db.get_user(uid) or {}
+    return normalize_pacing_key(doc.get("pacing_range", DEFAULT_PACING_KEY))
+
+
+async def _increment_usage_counters(user_id: int, copied: int) -> None:
+    if copied <= 0:
         return
-    user_id = message.from_user.id
-    try:
-        if await db.is_banned(user_id):
-            return
-    except Exception:
-        return
+    await db.increment_daily_usage(int(user_id), int(copied))
 
-    parsed = parse_tme_range(message.text)
-    if not parsed:
-        return
-    mode, chat_target, fromID, toID = parsed
 
-    if (toID - fromID + 1) > MAX_BATCH_RANGE:
-        try:
-            await message.reply_text(
-                f"<b>Batch Range Capped</b>\nMaximum <code>{MAX_BATCH_RANGE}</code> messages per request.",
-                parse_mode=enums.ParseMode.HTML,
-            )
-        except Exception:
-            pass
-        return
-
-    try:
-        if await db.check_limit(user_id):
-            btn = InlineKeyboardMarkup([[InlineKeyboardButton("Upgrade to Premium", callback_data="buy_premium")]])
-            await message.reply_photo(
-                SUBSCRIPTION,
-                caption=script.LIMIT_REACHED,
-                reply_markup=btn,
-                parse_mode=enums.ParseMode.HTML,
-            )
-            return
-    except Exception:
-        pass
-
-    try:
-        COORDINATOR.sweep_stale()
-    except Exception:
-        pass
-
-    if batch_temp.IS_BATCH.get(user_id) is False or user_id in getattr(COORDINATOR, "slots", {}):
-        try:
-            await message.reply_text("<b>A batch is already running.</b> Send /cancel to stop it.", parse_mode=enums.ParseMode.HTML)
-        except Exception:
-            pass
-        return
-
+async def run_coordinated_batch(
+    client: Client,
+    user_id: int,
+    item_ids: list[int],
+    process_item: ItemProcessor,
+    *,
+    label: str = "batch",
+    status_message: Message | None = None,
+    count_toward_quota: bool = True,
+) -> dict[str, int]:
+    """Run a bounded batch with slot acquisition, /cancel support, pacing, and cleanup."""
+    uid = int(user_id)
     current_task = asyncio.current_task()
-    batch_temp.IS_BATCH[user_id] = False
-    batch_temp.ACTIVE_TASKS[user_id] = current_task
-    slot_acquired = False
-    if current_task:
-        try:
-            COORDINATOR.register_task(user_id, current_task)
-            slot_acquired = True
-        except Exception:
-            slot_acquired = False
+    coord = _get_coordinator(client)
 
-    stats = {"user_id": user_id, "fetched": 0, "copied": 0, "skipped": 0, "reason": "completed"}
-    acc = None
-    consecutive_misses = 0
+    CANCEL_FLAGS.discard(uid)
+    if current_task is not None:
+        ACTIVE_TASKS[uid] = current_task
+
+    acquired = True
+    if coord is not None:
+        acquired = coord.acquire(uid, label=label, task=current_task)
+        if not acquired:
+            return {"total": len(item_ids), "done": 0, "failed": 0, "cancelled": 0, "busy": 1}
+        coord.register_task(uid, current_task)
+
+    total = len(item_ids)
+    done = 0
+    failed = 0
+    cancelled = 0
+    pacing_key = await get_user_pacing_key(uid)
+    low, high = PACING_PRESETS[pacing_key]
+    batch_temp.PACING["min_delay"] = low
+    batch_temp.PACING["max_delay"] = high
+    started_mono = time.monotonic()
+
     try:
-        msg_ids = list(range(fromID, toID + 1))
-        for idx, msgid in enumerate(msg_ids):
-            if batch_temp.IS_BATCH.get(user_id):
-                stats["reason"] = "cancelled"
+        for idx, item_id in enumerate(item_ids, start=1):
+            if is_batch_cancelled(uid):
+                cancelled = 1
                 break
 
-            if _seen_recently((user_id, str(chat_target), msgid)):
-                stats["skipped"] += 1
-                continue
+            item_t0 = time.monotonic()
+            try:
+                if coord is not None and getattr(coord, "io_semaphore", None) is not None:
+                    async with coord.io_semaphore:
+                        result = await process_item(item_id, idx, total)
+                else:
+                    result = await process_item(item_id, idx, total)
 
-            if mode == "public":
-                try:
-                    async with COORDINATOR.io_sem:
-                        copied = await client.copy_message(
-                            message.chat.id,
-                            chat_target,
-                            msgid,
-                            reply_to_message_id=message.id,
-                        )
-                    stats["fetched"] += 1
-                    stats["copied"] += 1
-                    consecutive_misses = 0
-                    await db.add_traffic(user_id)
-                    await db.save_batch_checkpoint(user_id, chat_target, msgid)
-                    await _forward_to_dump(client, user_id, copied)
-                    if idx < len(msg_ids) - 1:
-                        await asyncio.sleep(
-                            random.uniform(
-                                batch_temp.PACING["min_delay"],
-                                batch_temp.PACING["max_delay"],
-                            )
-                        )
-                    continue
-                except Exception:
-                    pass
-
-            if acc is None:
-                meta = await db.get_session_meta(user_id)
-                if meta.get("quarantined"):
-                    stats["reason"] = "quarantined"
-                    await message.reply_text(
-                        "<b>Session Quarantined</b>\nUse /session to review or clear quarantine.",
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-                    return
-                user_data = await db.get_session(user_id)
-                if not user_data:
-                    stats["reason"] = "no_session"
-                    await message.reply_text(
-                        "<b>Login Required</b>\nUse /login to connect your account for restricted posts.",
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-                    return
-                acc = Client(
-                    name=f"saverestricted_{user_id}",
-                    session_string=user_data,
-                    api_hash=API_HASH,
-                    api_id=API_ID,
-                    in_memory=True,
-                    workers=2,
-                    max_concurrent_transmissions=1,
-                    sleep_threshold=60,
+                done += 1
+                elapsed_ms = int((time.monotonic() - item_t0) * 1000)
+                size_bytes = int(result) if isinstance(result, (int, float)) and result > 0 else 0
+                logger.info(
+                    "Batch item ok uid=%s item=%s idx=%s/%s bytes=%s elapsed_ms=%s",
+                    uid,
+                    item_id,
+                    idx,
+                    total,
+                    size_bytes,
+                    elapsed_ms,
                 )
-                try:
-                    await acc.connect()
-                except Exception as e:
-                    await db.quarantine_session(user_id, e)
-                    stats["reason"] = "auth_failed"
-                    await message.reply_text(
-                        f"<b>Authentication Failed</b>\n<code>{_esc(e)}</code>",
-                        parse_mode=enums.ParseMode.HTML,
+                if coord is not None:
+                    coord.heartbeat(
+                        uid,
+                        done_items=done,
+                        total_items=total,
+                        last_ok_id=int(item_id),
                     )
-                    return
+            except asyncio.CancelledError:
+                cancelled = 1
+                raise
+            except Exception as exc:
+                failed += 1
+                logger.warning("Batch item failed uid=%s item=%s: %s", uid, item_id, exc)
 
-            outcome = await handle_restricted_content(client, acc, message, chat_target, msgid)
-            if outcome == "copied":
-                stats["fetched"] += 1
-                stats["copied"] += 1
-                consecutive_misses = 0
-                await db.save_batch_checkpoint(user_id, chat_target, msgid)
-            elif outcome == "skipped":
-                stats["fetched"] += 1
-                stats["skipped"] += 1
-                consecutive_misses = 0
-                await db.save_batch_checkpoint(user_id, chat_target, msgid)
-            else:
-                consecutive_misses += 1
-                await db.save_batch_checkpoint(
-                    user_id,
-                    chat_target,
-                    max(fromID - 1, msgid - 1),
-                    failed_msgid=msgid,
-                )
-                if consecutive_misses >= MAX_CONSECUTIVE_MISSES:
-                    stats["reason"] = "circuit_breaker"
-                    await message.reply_text("Stopped after repeated unavailable messages.")
+            if idx < total:
+                if is_batch_cancelled(uid):
+                    cancelled = 1
                     break
+                delay = await wait_random_pacing(pacing_key)
+                if coord is not None:
+                    coord.heartbeat(uid, last_pacing_delay=delay)
 
-            if idx < len(msg_ids) - 1:
-                await asyncio.sleep(
-                    random.uniform(
-                        batch_temp.PACING["min_delay"],
-                        batch_temp.PACING["max_delay"],
-                    )
-                )
-                if (idx + 1) % 15 == 0:
-                    await asyncio.sleep(random.uniform(25.0, 45.0))
-    except SessionDeadError:
-        stats["reason"] = "session_dead"
-        try:
-            await message.reply_text(
-                "<b>Session Quarantined</b>\nUse /session before logging in again.",
-                parse_mode=enums.ParseMode.HTML,
-            )
-        except Exception:
-            pass
-    except asyncio.CancelledError:
-        stats["reason"] = "cancelled"
-        try:
-            await message.reply_text("Batch cancelled.")
-        except Exception:
-            pass
-    finally:
-        batch_temp.LAST_BATCH = stats
-        batch_temp.IS_BATCH[user_id] = True
-        batch_temp.ACTIVE_TASKS.pop(user_id, None)
-        if slot_acquired:
+        if count_toward_quota and done > 0:
             try:
-                COORDINATOR.release_task(user_id)
-            except Exception:
-                pass
-        if acc is not None:
-            try:
-                await acc.disconnect()
-            except Exception:
-                pass
+                await _increment_usage_counters(uid, done)
+            except Exception as exc:
+                logger.warning("Usage counter update failed uid=%s: %s", uid, exc)
 
+        reason = "cancelled" if cancelled else ("partial_fail" if failed else "ok")
+        batch_temp.LAST_BATCH = {
+            "copied": done,
+            "skipped": failed,
+            "fetched": total,
+            "reason": reason,
+        }
 
-async def handle_restricted_content(client: Client, acc, message: Message, chat_target, msgid) -> str:
-    user_id = message.from_user.id
-    msg = await _safe_fetch_message(acc, user_id, chat_target, msgid)
-    if not msg or msg.empty:
-        return "miss"
-
-    msg_type = get_message_type(msg)
-    if not msg_type:
-        return "miss"
-    if _is_blocked_file(msg, msg_type):
-        return "skipped"
-
-    file_size = _get_media_size(msg, msg_type)
-    if file_size > FREE_LIMIT_SIZE and not await db.check_premium(user_id):
-        btn = InlineKeyboardMarkup([[InlineKeyboardButton("Upgrade to Premium", callback_data="buy_premium")]])
-        try:
-            await client.send_message(
-                message.chat.id,
-                script.SIZE_LIMIT,
-                reply_markup=btn,
+        if status_message is not None:
+            state = "Cancelled" if cancelled else "Completed"
+            elapsed_sec = round(time.monotonic() - started_mono, 1)
+            await status_message.edit_text(
+                f"<b>Batch {state}</b> ({pacing_label(pacing_key)})\n"
+                f"Done: <code>{done}/{total}</code> · Failed: <code>{failed}</code> · Time: <code>{elapsed_sec}s</code>",
                 parse_mode=enums.ParseMode.HTML,
             )
-        except Exception:
-            pass
-        return "skipped"
-
-    meta = {
-        "chat_title": str(getattr(msg.chat, "title", "") or chat_target),
-        "msg_id": str(msgid),
-        "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
-        "ext": os.path.splitext(getattr(getattr(msg, "document", None), "file_name", "") or "")[1],
-    }
-
-    if msg_type == "Text":
-        try:
-            clean_txt = await apply_text_filters(user_id, msg.text or "", meta=meta)
-            sent_txt = await client.send_message(
-                message.chat.id,
-                _esc(clean_txt, limit=4000),
-                parse_mode=enums.ParseMode.HTML,
-            )
-            await _forward_to_dump(client, user_id, sent_txt)
-        except Exception:
-            pass
-        return "copied"
-
-    await db.add_traffic(user_id)
-    smsg = await client.send_message(
-        message.chat.id,
-        "<b>Starting Download...</b>",
-        reply_to_message_id=message.id,
-        parse_mode=enums.ParseMode.HTML,
-    )
-
-    temp_dir = f"downloads/{message.id}_{msgid}"
-    down_status_file = f"{message.id}downstatus.txt"
-    up_status_file = f"{message.id}upstatus.txt"
-    os.makedirs(temp_dir, exist_ok=True)
-    down_task = None
-    up_task = None
-    sent_msg = None
-
-    try:
-        async with COORDINATOR.io_sem:
-            down_task = asyncio.create_task(downstatus(client, down_status_file, smsg, message.chat.id))
-            file = await acc.download_media(
-                msg,
-                file_name=f"{temp_dir}/",
-                progress=progress,
-                progress_args=[message, "down"],
-            )
-            _safe_remove(down_status_file)
-            if down_task:
-                down_task.cancel()
-            if not file:
-                return "miss"
-
-            up_task = asyncio.create_task(upstatus(client, up_status_file, smsg, message.chat.id))
-            ph_path = None
-            thumb_id = await db.get_thumbnail(user_id)
-            if thumb_id:
-                try:
-                    ph_path = await client.download_media(
-                        thumb_id, file_name=f"{temp_dir}/custom_thumb.jpg"
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to download custom thumb: {e}")
-
-            if not ph_path:
-                try:
-                    if msg_type == "Video" and msg.video.thumbs:
-                        ph_path = await acc.download_media(
-                            msg.video.thumbs[0].file_id, file_name=f"{temp_dir}/thumb.jpg"
-                        )
-                    elif msg_type == "Document" and msg.document.thumbs:
-                        ph_path = await acc.download_media(
-                            msg.document.thumbs[0].file_id, file_name=f"{temp_dir}/thumb.jpg"
-                        )
-                except Exception:
-                    pass
-
-            filename = os.path.basename(file)
-            meta["ext"] = os.path.splitext(filename)[1]
-            custom_caption = await db.get_caption(user_id)
-            if custom_caption:
-                try:
-                    final_caption = custom_caption.format(
-                        filename=filename, size=humanbytes(file_size)
-                    )
-                except Exception:
-                    final_caption = custom_caption
-            else:
-                final_caption = msg.caption or ""
-            final_caption = await apply_text_filters(user_id, final_caption, meta=meta)
-
-            if msg_type == "Document":
-                sent_msg = await client.send_document(
-                    message.chat.id, file, thumb=ph_path, caption=final_caption,
-                    progress=progress, progress_args=[message, "up"],
-                )
-            elif msg_type == "Video":
-                sent_msg = await client.send_video(
-                    message.chat.id, file, duration=msg.video.duration,
-                    width=msg.video.width, height=msg.video.height,
-                    thumb=ph_path, caption=final_caption,
-                    progress=progress, progress_args=[message, "up"],
-                )
-            elif msg_type == "Audio":
-                sent_msg = await client.send_audio(
-                    message.chat.id, file, thumb=ph_path, caption=final_caption,
-                    progress=progress, progress_args=[message, "up"],
-                )
-            elif msg_type == "Photo":
-                sent_msg = await client.send_photo(
-                    message.chat.id, file, caption=final_caption,
-                )
-
-        await _forward_to_dump(client, user_id, sent_msg)
-        return "copied"
-    except Exception as e:
-        try:
-            if batch_temp.IS_BATCH.get(user_id) or "Cancelled" in str(e):
-                await smsg.edit_text("Task cancelled.")
-            else:
-                await smsg.edit_text(f"Upload failed: {_esc(e, limit=200)}", parse_mode=enums.ParseMode.HTML)
-        except Exception:
-            pass
-        return "miss"
+        return {"total": total, "done": done, "failed": failed, "cancelled": cancelled, "busy": 0}
     finally:
-        for t in (down_task, up_task):
-            if t and not t.done():
-                t.cancel()
-        _safe_remove(down_status_file)
-        _safe_remove(up_status_file)
-        _safe_rmtree(temp_dir)
-        try:
-            await client.delete_messages(message.chat.id, [smsg.id])
-        except Exception:
-            pass
+        CANCEL_FLAGS.discard(uid)
+        if ACTIVE_TASKS.get(uid) is current_task:
+            ACTIVE_TASKS.pop(uid, None)
+        freed_bytes = cleanup_user_downloads(uid)
+        if freed_bytes:
+            logger.info("Cleaned %s bytes in downloads/u_%s", freed_bytes, uid)
+        if coord is not None and acquired:
+            coord.release(uid)
 
 
-@Client.on_callback_query(
-    filters.regex(r"^(dev_info|channels_info|settings_btn|buy_premium|help_btn|about_btn|start_btn|start_close_btn)$")
-)
-async def button_callbacks(client: Client, callback_query: CallbackQuery):
-    data = callback_query.data
-    message = callback_query.message
-    if not message:
+@Client.on_message(filters.private, group=2)
+async def auto_refresh_user_profile(client: Client, message: Message) -> None:
+    user = message.from_user
+    if not user:
         return
+    full_name = " ".join(p for p in (user.first_name, user.last_name) if p).strip() or "User"
     try:
-        if data == "dev_info":
-            await callback_query.answer(text=dev_text, show_alert=True)
-            return
-        if data == "channels_info":
-            await callback_query.answer(text=channels_text, show_alert=True)
-            return
-        if data == "settings_btn":
-            await settings_panel(client, callback_query)
-        elif data == "buy_premium":
-            buttons = [
-                [InlineKeyboardButton("Send Payment Proof", url="https://t.me/urr_sanji")],
-                [InlineKeyboardButton("Back to Home", callback_data="start_btn")],
-            ]
-            await client.edit_message_media(
-                message.chat.id,
-                message.id,
-                InputMediaPhoto(
-                    media=SUBSCRIPTION,
-                    caption=script.PREMIUM_TEXT.format(_esc(UPI_ID), _esc(QR_CODE)),
-                ),
-                reply_markup=InlineKeyboardMarkup(buttons),
-            )
-        elif data == "help_btn":
-            buttons = [[InlineKeyboardButton("Back to Home", callback_data="start_btn")]]
-            await client.edit_message_caption(
-                message.chat.id, message.id, caption=script.HELP_TXT,
-                reply_markup=InlineKeyboardMarkup(buttons), parse_mode=enums.ParseMode.HTML,
-            )
-        elif data == "about_btn":
-            buttons = [[InlineKeyboardButton("Back to Home", callback_data="start_btn")]]
-            await client.edit_message_caption(
-                message.chat.id, message.id, caption=script.ABOUT_TXT,
-                reply_markup=InlineKeyboardMarkup(buttons), parse_mode=enums.ParseMode.HTML,
-            )
-        elif data == "start_btn":
-            bot = await client.get_me()
-            buttons = [
-                [
-                    InlineKeyboardButton("Buy Premium", callback_data="buy_premium"),
-                    InlineKeyboardButton("Help & Guide", callback_data="help_btn"),
-                ],
-                [
-                    InlineKeyboardButton("Settings Panel", callback_data="settings_btn"),
-                    InlineKeyboardButton("About Bot", callback_data="about_btn"),
-                ],
-                [
-                    InlineKeyboardButton("Channels", callback_data="channels_info"),
-                    InlineKeyboardButton("Owner", callback_data="dev_info"),
-                ],
-            ]
-            await client.edit_message_media(
-                message.chat.id,
-                message.id,
-                InputMediaPhoto(
-                    media=START_IMAGE_FALLBACK,
-                    caption=script.START_TXT.format(
-                        callback_query.from_user.mention, bot.username, bot.first_name
-                    ),
-                ),
-                reply_markup=InlineKeyboardMarkup(buttons),
-            )
-        elif data == "start_close_btn":
-            await message.delete()
-    except Exception as e:
-        logger.debug(f"start callback fallback: {e}")
-    try:
-        await callback_query.answer()
-    except Exception:
-        pass
+        await db.refresh_user_profile(
+            int(user.id),
+            name=full_name,
+            username=user.username or "",
+            clear_blocked=True,
+        )
+    except Exception as exc:
+        logger.debug("Profile refresh skipped uid=%s: %s", user.id, exc)
+
+
+@Client.on_message(filters.command("cancel") & filters.private, group=1)
+async def cancel_batch_cmd(client: Client, message: Message) -> None:
+    if not message.from_user:
+        return
+    uid = int(message.from_user.id)
+    CANCEL_FLAGS.add(uid)
+
+    task = ACTIVE_TASKS.get(uid)
+    coord = _get_coordinator(client)
+    cancelled_task = False
+
+    if task is not None and not task.done():
+        task.cancel()
+        cancelled_task = True
+
+    if coord is not None:
+        coord.release(uid)
+
+    freed_bytes = cleanup_user_downloads(uid)
+    record_lifecycle(
+        "BATCH_CANCEL",
+        f"uid={uid} task_cancelled={cancelled_task} freed_bytes={freed_bytes}",
+    )
+    if cancelled_task:
+        await message.reply_text("Batch cancellation requested. Cleaning temp files and releasing slot.")
+    else:
+        await message.reply_text("No active batch found; cleared stale slot lock and temp files.")
