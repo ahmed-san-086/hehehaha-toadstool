@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import signal
 import sys
+import traceback
 from typing import Any
 
 from pyrogram import Client, idle
@@ -33,8 +35,25 @@ from database.db import db
 from database.db_reliability import ensure_audit_ttl_index
 from keep_alive import start_keep_alive, stop_keep_alive
 
-install_log_capture(level=getattr(logging, LOG_LEVEL, logging.INFO))
+# Force immediate log visibility in Render free-tier consoles.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
+logging.basicConfig(
+    level=getattr(logging, str(LOG_LEVEL or "INFO").upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    stream=sys.stdout,
+    force=True,
+)
+install_log_capture(level=getattr(logging, str(LOG_LEVEL or "INFO").upper(), logging.INFO))
 logger = logging.getLogger("cantarella.bot")
+
+
+def _emit(msg: str) -> None:
+    print(msg, file=sys.stdout, flush=True)
 
 
 def _parse_int(value: Any, default: int = 0) -> int:
@@ -79,9 +98,41 @@ app = Client(
 app.coordinator = coordinator
 
 
+def _wrap_handler_diagnostics(client: Client) -> None:
+    """Log incoming private updates and any handler exceptions to Render stdout."""
+    dispatcher = getattr(client, "dispatcher", None)
+    groups = getattr(dispatcher, "groups", None)
+    if not isinstance(groups, dict):
+        return
+
+    for group_id, handlers in groups.items():
+        for handler in handlers:
+            orig_cb = getattr(handler, "callback", None)
+            if orig_cb is None or getattr(orig_cb, "_cantarella_diag_wrapped", False):
+                continue
+
+            @functools.wraps(orig_cb)
+            async def _wrapped_cb(cli: Client, update: Any, _cb=orig_cb, _grp=group_id) -> Any:
+                uid = getattr(getattr(update, "from_user", None), "id", None)
+                text = getattr(update, "text", None)
+                if text and str(text).startswith("/"):
+                    _emit(f"[DIAG] recv group={_grp} uid={uid} cmd={str(text).splitlines()[0][:64]}")
+                try:
+                    return await _cb(cli, update)
+                except Exception as exc:
+                    _emit(f"[DIAG_ERR] group={_grp} uid={uid} {type(exc).__name__}: {exc}")
+                    traceback.print_exc(file=sys.stdout)
+                    sys.stdout.flush()
+                    raise
+
+            _wrapped_cb._cantarella_diag_wrapped = True  # type: ignore[attr-defined]
+            handler.callback = _wrapped_cb
+
+
 def _install_signal_handlers(loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event) -> None:
     def _trigger_stop() -> None:
         record_lifecycle("BOT_STOPPING", "signal_received", level=logging.WARNING)
+        _emit("[STOP] Signal received, shutting down.")
         if not stop_event.is_set():
             stop_event.set()
 
@@ -96,12 +147,19 @@ async def main() -> None:
     admin_set = _build_admin_set()
     owner_int = _parse_int(OWNER_ID, 0)
 
+    _emit(
+        f"[BOOT] pid={os.getpid()} api_id_set={bool(_parse_int(API_ID, 0))} "
+        f"token_set={bool(BOT_TOKEN)} owner={owner_int} admins={len(admin_set)}"
+    )
+
     for warning in validate_config():
         logger.warning("Config check: %s", warning)
         record_lifecycle("CONFIG_WARNING", warning, level=logging.WARNING)
+        _emit(f"[CONFIG_WARN] {warning}")
 
     record_lifecycle("BOT_STARTING", f"pid={os.getpid()} max_concurrent={MAX_CONCURRENT}")
     start_keep_alive()
+    _emit("[KEEP_ALIVE] Started web server.")
 
     db_client = getattr(db, "_client", None)
     audit_col = db_client[DB_NAME][AUDIT_COLLECTION] if db_client is not None else None
@@ -118,23 +176,41 @@ async def main() -> None:
         max_batch=MAX_BATCH_RANGE,
         max_concurrent=MAX_CONCURRENT,
     )
+    _emit("[UI] Registered UI handlers.")
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     _install_signal_handlers(loop, stop_event)
 
     try:
+        _emit("[START] Connecting Telegram client...")
         await app.start()
         app.coordinator = coordinator
+        _wrap_handler_diagnostics(app)
 
-        await db.ensure_indexes()
-        await ensure_audit_ttl_index(db_client, db_name=DB_NAME, collection_name=AUDIT_COLLECTION)
+        me = await app.get_me()
+        _emit(
+            f"[TELEGRAM_CONNECTED] id={getattr(me, 'id', None)} "
+            f"username=@{getattr(me, 'username', '')}"
+        )
+
+        try:
+            await db.ensure_indexes()
+            _emit("[DB] ensure_indexes OK.")
+        except Exception as exc:
+            _emit(f"[DB_WARN] ensure_indexes failed: {type(exc).__name__}: {exc}")
+
+        try:
+            await ensure_audit_ttl_index(db_client, db_name=DB_NAME, collection_name=AUDIT_COLLECTION)
+            _emit("[DB] audit TTL index OK.")
+        except Exception as exc:
+            _emit(f"[DB_WARN] audit TTL index failed: {type(exc).__name__}: {exc}")
 
         record_lifecycle(
             "BOT_ONLINE",
             f"admins={len(admin_set)} max_batch={MAX_BATCH_RANGE} free_limit={FREE_DAILY_LIMIT}",
         )
-        logger.info("Cantarella online (admins=%s, max_batch=%s)", len(admin_set), MAX_BATCH_RANGE)
+        _emit(f"[BOT_ONLINE] Ready for updates (max_batch={MAX_BATCH_RANGE}).")
 
         idle_task = asyncio.create_task(idle())
         wait_task = asyncio.create_task(stop_event.wait())
@@ -147,17 +223,21 @@ async def main() -> None:
         await asyncio.gather(*pending, return_exceptions=True)
     except asyncio.CancelledError:
         record_lifecycle("BOT_STOPPING", "task_cancelled", level=logging.WARNING)
+        _emit("[STOP] Task cancelled.")
     except Exception as exc:
         record_lifecycle("BOT_CRASHED", f"{type(exc).__name__}: {exc}", level=logging.CRITICAL)
-        logger.exception("Fatal error in Cantarella main loop")
+        _emit(f"[FATAL_STARTUP] {type(exc).__name__}: {exc}")
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
         raise
     finally:
         record_lifecycle("BOT_STOPPING", "shutdown_cleanup", level=logging.WARNING)
+        _emit("[CLEANUP] Stopping client and web server...")
         try:
             if app.is_initialized:
                 await app.stop()
         except Exception as exc:
-            logger.warning("Error stopping Pyrogram client: %s", exc)
+            _emit(f"[CLEANUP_WARN] app.stop error: {type(exc).__name__}: {exc}")
         stop_keep_alive()
 
 
@@ -166,4 +246,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         record_lifecycle("BOT_STOPPING", "keyboard_interrupt", level=logging.WARNING)
+        _emit("[STOP] KeyboardInterrupt.")
         sys.exit(0)
