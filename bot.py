@@ -10,6 +10,7 @@ import traceback
 from typing import Any
 
 from pyrogram import Client, idle
+from pyrogram.handlers import MessageHandler
 
 from cantarella.batch_runtime import BatchCoordinator
 from cantarella.log_buffer import install_log_capture, record_lifecycle
@@ -35,7 +36,6 @@ from database.db import db
 from database.db_reliability import ensure_audit_ttl_index
 from keep_alive import start_keep_alive, stop_keep_alive
 
-# Force immediate log visibility in Render free-tier consoles.
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(line_buffering=True)
@@ -99,7 +99,6 @@ app.coordinator = coordinator
 
 
 def _wrap_handler_diagnostics(client: Client) -> None:
-    """Log incoming private updates and any handler exceptions to Render stdout."""
     dispatcher = getattr(client, "dispatcher", None)
     groups = getattr(dispatcher, "groups", None)
     if not isinstance(groups, dict):
@@ -125,8 +124,15 @@ def _wrap_handler_diagnostics(client: Client) -> None:
                     sys.stdout.flush()
                     raise
 
-            _wrapped_cb._cantarella_diag_wrapped = True  # type: ignore[attr-defined]
+            _wrapped_cb._cantarella_diag_wrapped = True
             handler.callback = _wrapped_cb
+
+
+async def _raw_probe(cli: Client, msg: Any) -> None:
+    uid = getattr(getattr(msg, "from_user", None), "id", None)
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    text = getattr(msg, "text", None)
+    _emit(f"[RAW_PROBE] chat={chat_id} from={uid} text={text!r}")
 
 
 def _install_signal_handlers(loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event) -> None:
@@ -186,6 +192,7 @@ async def main() -> None:
         _emit("[START] Connecting Telegram client...")
         await app.start()
         app.coordinator = coordinator
+        app.add_handler(MessageHandler(_raw_probe), group=-1)
         _wrap_handler_diagnostics(app)
 
         me = await app.get_me()
