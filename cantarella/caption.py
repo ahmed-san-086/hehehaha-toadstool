@@ -1,98 +1,143 @@
-from pyrogram import Client, filters, enums
+
+import html
+from pyrogram import Client, enums, filters
 from pyrogram.types import Message
 from database.db import db
+from logger import LOGGER
 
-# ======================================================
-# /set_caption - Set Custom Caption
-# ======================================================
+logger = LOGGER(__name__)
+RULE = "━━━━━━━━━━━━━━━━━━━━━━━━"
+
+
+def _esc(val, fallback: str = "N/A", limit: int = 800) -> str:
+    try:
+        raw = fallback if val is None else str(val)
+        return html.escape(raw.replace("\r", " ").replace("\n", " ").strip()[:limit])
+    except Exception:
+        return html.escape(fallback)
+
+
+async def _ensure_user(message: Message) -> int | None:
+    user = message.from_user
+    if not user:
+        return None
+    uid = int(user.id)
+    try:
+        if not await db.is_user_exist(uid):
+            await db.add_user(uid, user.first_name or "User")
+    except Exception as e:
+        logger.debug(f"caption ensure_user fallback: {e}")
+    return uid
+
+
 @Client.on_message(filters.command("set_caption") & filters.private)
 async def set_caption(client: Client, message: Message):
-    user_id = message.from_user.id
-    
-    # 1. Ensure User Exists
-    if not await db.is_user_exist(user_id):
-        await db.add_user(user_id, message.from_user.first_name)
+    user_id = await _ensure_user(message)
+    if user_id is None:
+        return
 
-    # 2. Validate Input
     if len(message.command) < 2:
-        return await message.reply_text(
-            "<b>⚠️ Usage Error</b>\n\n"
-            "Please provide the caption text after the command.\n\n"
-            "<b>Correct Format:</b>\n"
-            "<code>/set_caption Your Caption Here</code>\n\n"
-            "<b>Supported Placeholders:</b>\n"
-            "• <code>{filename}</code> : Original File Name\n"
-            "• <code>{size}</code> : File Size\n\n"
-            "<i>Example:</i> <code>/set_caption File: {filename} | Size: {size}</code>",
-            parse_mode=enums.ParseMode.HTML
-        )
+        try:
+            await message.reply_text(
+                "<b>Usage Error</b>\n"
+                f"{RULE}\n"
+                "Please provide the caption text after the command.\n\n"
+                "<b>Format:</b> <code>/set_caption Your Caption Here</code>\n"
+                "<b>Placeholders:</b>\n"
+                "• <code>{filename}</code> : Original file name\n"
+                "• <code>{size}</code> : File size\n\n"
+                "<i>Example:</i> <code>/set_caption File: {filename} | Size: {size}</code>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+        except Exception as e:
+            logger.debug(f"set_caption usage reply failed: {e}")
+        return
 
-    # 3. Save to Database
     caption = message.text.split(" ", 1)[1].strip()
-    await db.set_caption(user_id, caption)
+    try:
+        await db.set_caption(user_id, caption)
+        await message.reply_text(
+            "<b>Custom Caption Saved</b>\n"
+            f"{RULE}\n"
+            f"<b>Preview:</b>\n<code>{_esc(caption, limit=800)}</code>\n\n"
+            "<i>Applied to your future downloads.</i>",
+            parse_mode=enums.ParseMode.HTML,
+        )
+    except Exception as e:
+        logger.error(f"set_caption failed for {user_id}: {e}")
+        try:
+            await message.reply_text(
+                f"<b>Failed to save caption:</b> <code>{_esc(e, limit=200)}</code>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+        except Exception:
+            pass
 
-    await message.reply_text(
-        "<b>✅ Custom Caption Saved!</b>\n\n"
-        f"<b>Preview:</b>\n<code>{caption}</code>\n\n"
-        "<i>This caption will be applied to your future downloads.</i>",
-        parse_mode=enums.ParseMode.HTML
-    )
 
-# ======================================================
-# /see_caption - View Current Caption
-# ======================================================
 @Client.on_message(filters.command("see_caption") & filters.private)
 async def see_caption(client: Client, message: Message):
-    user_id = message.from_user.id
-    
-    # 1. Ensure User Exists
-    if not await db.is_user_exist(user_id):
-        await db.add_user(user_id, message.from_user.first_name)
+    user_id = await _ensure_user(message)
+    if user_id is None:
+        return
 
-    # 2. Fetch Caption
-    caption = await db.get_caption(user_id)
+    try:
+        caption = await db.get_caption(user_id)
+        if caption:
+            await message.reply_text(
+                "<b>Your Custom Caption</b>\n"
+                f"{RULE}\n"
+                f"<code>{_esc(caption, limit=800)}</code>\n\n"
+                "<i>Use /del_caption to remove it.</i>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+        else:
+            await message.reply_text(
+                "<b>No Caption Set</b>\n"
+                f"{RULE}\n"
+                "<i>Using the default caption. Use /set_caption to customize it.</i>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+    except Exception as e:
+        logger.error(f"see_caption failed for {user_id}: {e}")
+        try:
+            await message.reply_text(
+                f"<b>Unable to load caption:</b> <code>{_esc(e, limit=200)}</code>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+        except Exception:
+            pass
 
-    if caption:
-        await message.reply_text(
-            "<b>📝 Your Custom Caption</b>\n\n"
-            f"<code>{caption}</code>\n\n"
-            "<i>To delete this, use /del_caption</i>",
-            parse_mode=enums.ParseMode.HTML
-        )
-    else:
-        await message.reply_text(
-            "<b>❌ No Caption Set</b>\n\n"
-            "You are currently using the default bot caption.\n"
-            "<i>Use /set_caption to customize it.</i>",
-            parse_mode=enums.ParseMode.HTML
-        )
 
-# ======================================================
-# /del_caption - Delete Custom Caption
-# ======================================================
 @Client.on_message(filters.command("del_caption") & filters.private)
 async def del_caption(client: Client, message: Message):
-    user_id = message.from_user.id
-    
-    # 1. Ensure User Exists
-    if not await db.is_user_exist(user_id):
-        await db.add_user(user_id, message.from_user.first_name)
+    user_id = await _ensure_user(message)
+    if user_id is None:
+        return
 
-    # 2. Check if caption exists
-    caption = await db.get_caption(user_id)
+    try:
+        caption = await db.get_caption(user_id)
+        if not caption:
+            await message.reply_text(
+                "<b>No Caption Found</b>\n"
+                f"{RULE}\n"
+                "<i>You do not have a custom caption set.</i>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+            return
 
-    if not caption:
-        return await message.reply_text(
-            "<b>⚠️ No Caption Found</b>\n\n"
-            "You don't have a custom caption set.",
-            parse_mode=enums.ParseMode.HTML
+        await db.del_caption(user_id)
+        await message.reply_text(
+            "<b>Custom Caption Removed</b>\n"
+            f"{RULE}\n"
+            "<i>Your uploads will now use the default caption.</i>",
+            parse_mode=enums.ParseMode.HTML,
         )
-
-    # 3. Delete from Database
-    await db.del_caption(user_id)
-
-    await message.reply_text(
-        "<b>🗑 Custom Caption Removed</b>\n\n"
-        "<i>Your uploads will now use the default bot caption.</i>",
-        parse_mode=enums.ParseMode.HTML
-    )
+    except Exception as e:
+        logger.error(f"del_caption failed for {user_id}: {e}")
+        try:
+            await message.reply_text(
+                f"<b>Failed to delete caption:</b> <code>{_esc(e, limit=200)}</code>",
+                parse_mode=enums.ParseMode.HTML,
+            )
+        except Exception:
+            pass

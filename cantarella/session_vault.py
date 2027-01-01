@@ -1,103 +1,116 @@
-import datetime as dt
+from __future__ import annotations
+
+import base64
+import hashlib
 import logging
 import os
+from typing import Any
+
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 logger = logging.getLogger(__name__)
 
-AUTH_DEAD_CODES = (
-    "AUTH_KEY_UNREGISTERED",
-    "SESSION_REVOKED",
-    "SESSION_EXPIRED",
-    "USER_DEACTIVATED",
-    "USER_DEACTIVATED_BAN",
-)
+ENC_PREFIX = "enc:"
 
 
-def _load_vault() -> MultiFernet | None:
-    raw = os.getenv("SESSION_ENC_KEY", "").strip()
+def _derive_fernet_key(raw: str) -> bytes:
+    token = (raw or "").strip().encode("utf-8")
+    try:
+        Fernet(token)
+        return token
+    except Exception:
+        digest = hashlib.sha256(token).digest()
+        return base64.urlsafe_b64encode(digest)
+
+
+def parse_vault_keys(raw_env: str | None = None) -> list[bytes]:
+    raw = raw_env if raw_env is not None else os.getenv("SESSION_ENC_KEY", "")
     if not raw:
-        return None
-    keys = []
-    for part in raw.split(","):
-        k = part.strip()
-        if not k:
+        return []
+    keys: list[bytes] = []
+    for part in str(raw).split(","):
+        item = part.strip()
+        if not item:
             continue
         try:
-            keys.append(Fernet(k.encode("utf-8")))
+            key = _derive_fernet_key(item)
+            Fernet(key)
+            keys.append(key)
         except Exception as exc:
-            logger.warning("Ignoring invalid SESSION_ENC_KEY entry: %s", exc)
-    return MultiFernet(keys) if keys else None
-
-
-_VAULT = _load_vault()
+            logger.warning("Skipping invalid vault key entry: %s", exc)
+    return keys
 
 
 def vault_configured() -> bool:
-    return _VAULT is not None
+    return len(parse_vault_keys()) > 0
 
 
-def encode_for_mode(raw_session: str, encrypt_enabled: bool) -> tuple[str, str]:
-    val = (raw_session or "").strip()
-    if not encrypt_enabled or _VAULT is None:
-        return val, "plain"
-    if val.startswith("enc:"):
-        return val, "encrypted"
-    token = _VAULT.encrypt(val.encode("utf-8")).decode("utf-8")
-    return f"enc:{token}", "encrypted"
+def get_vault() -> MultiFernet | None:
+    keys = parse_vault_keys()
+    if not keys:
+        return None
+    try:
+        return MultiFernet([Fernet(k) for k in keys])
+    except Exception as exc:
+        logger.error("Failed to initialize MultiFernet vault: %s", exc)
+        return None
 
 
-def encode_session_for_storage(raw_session: str, *, encrypt: bool = False) -> str:
-    encoded, _ = encode_for_mode(raw_session, encrypt)
-    return encoded
+def encode_session_for_storage(session_str: str | None, *, encrypt: bool = False) -> str | None:
+    if not session_str:
+        return None
+    raw = str(session_str)
+    if raw.startswith(ENC_PREFIX):
+        if not encrypt:
+            decoded, status = decode_stored_session(raw)
+            if status == "ok" and decoded:
+                return decoded
+            raise RuntimeError(f"Cannot downgrade encrypted session ({status})")
+        return raw
+
+    if not encrypt:
+        return raw
+
+    vault = get_vault()
+    if vault is None:
+        raise RuntimeError("SESSION_ENC_KEY is not configured or invalid")
+    token = vault.encrypt(raw.encode("utf-8")).decode("utf-8")
+    return f"{ENC_PREFIX}{token}"
 
 
-def decode_stored_session(stored: str | None) -> tuple[str | None, str]:
+def decode_stored_session(stored: Any) -> tuple[str | None, str]:
     if not stored:
-        return None, "missing"
-    if not stored.startswith("enc:"):
-        return stored, "plain"
-    if _VAULT is None:
+        return None, "empty"
+    raw = str(stored)
+    if not raw.startswith(ENC_PREFIX):
+        return raw, "plain"
+
+    payload = raw[len(ENC_PREFIX) :].encode("utf-8")
+    vault = get_vault()
+    if vault is None:
         return None, "missing_key"
     try:
-        return _VAULT.decrypt(stored[4:].encode("utf-8")).decode("utf-8"), "encrypted"
+        plain = vault.decrypt(payload).decode("utf-8")
+        return plain, "ok"
     except InvalidToken:
         return None, "key_mismatch"
+    except Exception:
+        return None, "decrypt_error"
 
 
-async def toggle_server_vault(users_col, user_id: int, enable_vault: bool) -> tuple[bool, str]:
-    if enable_vault and _VAULT is None:
-        return False, "missing_key"
-    doc = await users_col.find_one({"id": int(user_id)}, {"session": 1}) or {}
-    current = doc.get("session")
-    updates: dict = {
-        "encrypt_session": bool(enable_vault),
-        "session_mode_updated_at": dt.datetime.now(dt.timezone.utc),
-    }
-    if current:
-        plain_session, status = decode_stored_session(current)
-        if status in ("missing_key", "key_mismatch") or not plain_session:
-            return False, status
-        encoded, state = encode_for_mode(plain_session, bool(enable_vault))
-        updates["session"] = encoded
-    else:
-        state = "vault_on" if enable_vault else "standard_off"
-    await users_col.update_one({"id": int(user_id)}, {"$set": updates}, upsert=True)
-    return True, state
-
-
-async def maybe_quarantine_session(users_col, user_id: int, err: Exception) -> bool:
-    text = f"{type(err).__name__}: {err}"
-    if not any(code in text for code in AUTH_DEAD_CODES):
-        return False
-    await users_col.update_one(
-        {"id": int(user_id)},
-        {
-            "$set": {
-                "session_quarantined": True,
-                "session_quarantine_reason": text[:160],
-                "session_quarantined_at": dt.datetime.now(dt.timezone.utc),
-            }
-        },
-    )
-    return True
+def rotate_stored_session(stored: Any) -> tuple[str | None, str]:
+    if not stored:
+        return None, "empty"
+    raw = str(stored)
+    if not raw.startswith(ENC_PREFIX):
+        return raw, "plain"
+    vault = get_vault()
+    if vault is None:
+        return None, "missing_key"
+    try:
+        rotated = vault.rotate(raw[len(ENC_PREFIX) :].encode("utf-8")).decode("utf-8")
+        return f"{ENC_PREFIX}{rotated}", "rotated"
+    except InvalidToken:
+        return None, "key_mismatch"
+    except Exception:
+        return None, "rotate_error"

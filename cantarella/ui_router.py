@@ -1,23 +1,16 @@
-"""Unified Sci-Fi telemetry UI router for Cantarella (v2.8).
-
-Designed for 512MB Render workers with zero-exception guards:
-- Sub-bar + numeric anchors (glitch `///───`, rail `═─`, radar `|●···|`)
-- Exact multi-band live transfer receipt (`render_transfer_progress`)
-- Per-user callback debouncing (0.45s) & state-hash edit skipping
-- Two-step confirmation gates (20s TTL) for vault mode flips
-- Safe Vault / MultiFernet status & quarantine recovery
-"""
-
 from __future__ import annotations
 
 import functools
 import hashlib
+import html
 import logging
 import os
+import resource
+import shutil
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
-from pyrogram import Client, filters
+from pyrogram import Client, enums, filters
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
@@ -38,8 +31,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DIV = "──────────────────────────"
-DIV_WIDE = "═══════════════════════════════════════════════════════"
+RULE = "━━━━━━━━━━━━━━━━━━━━━━━━"
+RENDER_RAM_MB = 512.0
+DB_PING_BUDGET_MS = 250.0
 
 _LAST_TAP: dict[tuple[int, str], float] = {}
 _LAST_HASH: dict[tuple[int, int], str] = {}
@@ -61,13 +55,13 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _scrub(val: Any, fallback: str = "N/A", limit: int = 64) -> str:
+def _esc(val: Any, fallback: str = "N/A", limit: int = 120) -> str:
     try:
         raw = fallback if val is None else str(val)
-        cleaned = raw.replace("`", "´").replace("\r", " ").replace("\n", " ").strip()
-        return (cleaned or fallback)[:limit]
+        cleaned = raw.replace("\r", " ").replace("\n", " ").strip()
+        return html.escape((cleaned or fallback)[:limit])
     except Exception:
-        return fallback
+        return html.escape(fallback)
 
 
 def _key_count() -> int:
@@ -89,11 +83,47 @@ def _token_fingerprint(raw_sess: Any) -> str:
         return "err"
 
 
-def _fmt_mb(num_bytes: int | float | None) -> str:
+def _cgroup_mem_mb() -> float | None:
+    for path in (
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return int(f.read().strip()) / (1024 * 1024)
+        except OSError:
+            continue
+        except Exception:
+            continue
+    return None
+
+
+def _dir_size_mb(path: str) -> float:
+    try:
+        if not path or not os.path.isdir(path):
+            return 0.0
+        total = 0
+        for root, _, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    continue
+        return round(total / (1024 * 1024), 2)
+    except Exception:
+        return 0.0
+
+
+def _disk_free_gb() -> float:
+    try:
+        return round(shutil.disk_usage("/tmp").free / (1024**3), 2)
+    except Exception:
+        return 0.0
+
+
+def _fmt_mb(num_bytes: int | float | None) -> float:
     val = _safe_float(num_bytes, 0.0)
-    if val <= 0:
-        return "0.0 MB"
-    return f"{val / (1024 * 1024):.1f} MB"
+    return round(val / (1024 * 1024), 1) if val > 0 else 0.0
 
 
 def _fmt_eta(
@@ -104,12 +134,12 @@ def _fmt_eta(
     rem = max(0.0, _safe_float(total_bytes, 0.0) - _safe_float(done_bytes, 0.0))
     spd = _safe_float(speed_bps, 0.0)
     if rem <= 0 or spd <= 0:
-        return "calc"
+        return "calculating"
     secs = int(rem / spd)
     if secs < 60:
         return f"~{secs}s"
     mins, rem_s = divmod(secs, 60)
-    return f"~{mins}m{rem_s:02d}s"
+    return f"~{mins}m {rem_s:02d}s"
 
 
 def _fmt_elapsed(seconds: int | float | None) -> str:
@@ -119,61 +149,121 @@ def _fmt_elapsed(seconds: int | float | None) -> str:
     return f"{h:02d}:{m:02d}:{rem:02d}" if h else f"{m:02d}:{rem:02d}"
 
 
-def _glitch_anchor(pct: int, width: int = 6) -> str:
-    pct_n = max(0, min(100, _safe_int(pct, 0)))
-    filled = round((pct_n / 100) * width)
-    bar = ("/" * filled) + ("─" * (width - filled))
-    return f"{bar} · {pct_n}/100 ({pct_n}%)"
-
-
-def _rail_anchor(done: int, total: int, width: int = 8) -> str:
-    done_n = max(0, _safe_int(done, 0))
-    total_n = max(1, _safe_int(total, 1))
-    ratio = max(0.0, min(1.0, done_n / total_n))
+def _rail(used: float, total: float, width: int = 10) -> str:
+    u = max(0.0, _safe_float(used, 0.0))
+    t = _safe_float(total, 0.0)
+    if t <= 0:
+        return f"[{'═' * width}]"
+    ratio = max(0.0, min(1.0, u / t))
     filled = round(ratio * width)
-    pct_n = int(ratio * 100)
-    bar = ("═" * filled) + ("─" * (width - filled))
-    return f"{bar} · {done_n}/{total_n} ({pct_n}%)"
+    return f"[{'═' * filled}{'─' * (width - filled)}]"
 
 
-def _radar_anchor(used: int, cap: int, width: int = 10) -> str:
-    used_n = max(0, _safe_int(used, 0))
-    cap_n = max(1, _safe_int(cap, 1))
-    ratio = max(0.0, min(1.0, used_n / cap_n))
-    filled = round(ratio * width)
-    bar = ("●" * filled) + ("·" * (width - filled))
-    return f"|{bar}| · {used_n}/{cap_n}"
-
-
-def _sub_bar(
-    used: int,
-    total: int,
-    width: int = 10,
-    style: str = "rail",
-    unit: str = "",
+def _double_rail(
+    primary_label: str,
+    primary_used: float,
+    primary_total: float,
+    primary_unit: str,
+    secondary_label: str,
+    secondary_used: float,
+    secondary_total: float,
+    secondary_unit: str,
+    *,
+    primary_extra: str = "",
+    secondary_extra: str = "",
 ) -> str:
-    suffix = f" {unit}" if unit else ""
-    try:
-        u = max(0, int(used))
-        t = int(total)
-        if style == "radar":
-            if t <= 0:
-                return f"|{'●' * width}| · {u}/∞{suffix}"
-            ratio = max(0.0, min(1.0, u / t))
-            filled = round(ratio * width)
-            pct = int(ratio * 100)
-            glyph = f"|{'●' * filled}{'·' * (width - filled)}|"
-            return f"{glyph} · {u}/{t}{suffix} ({pct}%)"
+    p_pct = int(max(0.0, min(1.0, primary_used / primary_total)) * 100) if primary_total > 0 else 0
+    s_pct = int(max(0.0, min(1.0, secondary_used / secondary_total)) * 100) if secondary_total > 0 else 0
 
-        if t <= 0:
-            return f"{'═' * width} · {u}/∞{suffix}"
-        ratio = max(0.0, min(1.0, u / t))
-        filled = round(ratio * width)
-        pct = int(ratio * 100)
-        glyph = f"{'═' * filled}{'─' * (width - filled)}"
-        return f"{glyph} · {u}/{t}{suffix} ({pct}%)"
+    if primary_total <= 0:
+        p_nums = f"{primary_used:.0f}/∞ {primary_unit}"
+    elif primary_unit in ("MB", "ms"):
+        p_nums = f"{primary_used:.1f}/{primary_total:.1f} {primary_unit} ({p_pct}%)"
+    else:
+        p_nums = f"{int(primary_used)}/{int(primary_total)} {primary_unit} ({p_pct}%)"
+
+    if secondary_total <= 0:
+        s_nums = f"{secondary_used:.0f}/∞ {secondary_unit}"
+    elif secondary_unit in ("MB", "ms"):
+        s_nums = f"{secondary_used:.1f}/{secondary_total:.1f} {secondary_unit} ({s_pct}%)"
+    else:
+        s_nums = f"{int(secondary_used)}/{int(secondary_total)} {secondary_unit} ({s_pct}%)"
+
+    p_tail = f" · {_esc(primary_extra, '', 40)}" if primary_extra else ""
+    s_tail = f" · {_esc(secondary_extra, '', 40)}" if secondary_extra else ""
+
+    return (
+        f"<b>{_esc(primary_label, 'Primary', 16)}:</b> <code>{_rail(primary_used, primary_total)}</code> <code>{_esc(p_nums)}</code>{p_tail}\n"
+        f"<b>{_esc(secondary_label, 'Secondary', 16)}:</b> <code>{_rail(secondary_used, secondary_total)}</code> <code>{_esc(s_nums)}</code>{s_tail}"
+    )
+
+
+async def _loop_lag_ms() -> float:
+    try:
+        t0 = time.perf_counter()
+        await asyncio.sleep(0.01)
+        return round(max(0.0, (time.perf_counter() - t0 - 0.01) * 1000), 1)
     except Exception:
-        return f"{'─' * width} · 0/0{suffix}"
+        return 0.0
+
+
+def _collect_snapshot(coordinator: BatchCoordinator | None) -> dict[str, Any]:
+    rss_mb = 0.0
+    try:
+        rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+    except Exception:
+        rss_mb = 0.0
+    cg_mb = _cgroup_mem_mb()
+    mem_used = round(cg_mb if cg_mb is not None else rss_mb, 1)
+    dl_mb = _dir_size_mb("downloads")
+    disk_free = _disk_free_gb()
+
+    pacing_min = 10.0
+    pacing_max = 15.0
+    flood_hits = 0
+    last_wait = 0.0
+    copied = 0
+    skipped = 0
+    fetched = 0
+    last_reason = "none"
+    try:
+        from cantarella.start import batch_temp
+
+        pacing_min = _safe_float(batch_temp.PACING.get("min_delay"), 10.0)
+        pacing_max = _safe_float(batch_temp.PACING.get("max_delay"), 15.0)
+        flood_hits = _safe_int(batch_temp.FLOOD_STATS.get("hits"), 0)
+        last_wait = _safe_float(batch_temp.FLOOD_STATS.get("last_wait"), 0.0)
+        last = dict(batch_temp.LAST_BATCH or {})
+        copied = _safe_int(last.get("copied"), 0)
+        skipped = _safe_int(last.get("skipped"), 0)
+        fetched = _safe_int(last.get("fetched"), copied + skipped)
+        last_reason = _esc(last.get("reason"), "none", 24)
+    except Exception:
+        pass
+
+    slots_used = 0
+    try:
+        slots_used = len(getattr(coordinator, "slots", {}) or {})
+    except Exception:
+        slots_used = 0
+
+    hit_rate = round((copied / fetched) * 100, 1) if fetched > 0 else 0.0
+    return {
+        "rss_mb": rss_mb,
+        "mem_used_mb": mem_used,
+        "mem_source": "cgroup" if cg_mb is not None else "RSS",
+        "dl_mb": dl_mb,
+        "disk_free_gb": disk_free,
+        "slots_used": slots_used,
+        "pacing_min": pacing_min,
+        "pacing_max": pacing_max,
+        "flood_hits": flood_hits,
+        "last_wait": last_wait,
+        "copied": copied,
+        "skipped": skipped,
+        "hit_rate": hit_rate,
+        "last_reason": last_reason,
+    }
 
 
 def _kb_sig(kb: InlineKeyboardMarkup | None) -> str:
@@ -228,18 +318,27 @@ async def _safe_edit(
         f"{clipped}||{_kb_sig(kb)}".encode("utf-8", "ignore"),
         digest_size=8,
     ).hexdigest()
-    msg_key = (getattr(message.chat, "id", 0), getattr(message, "id", 0))
+    msg_key = (_safe_int(getattr(getattr(message, "chat", None), "id", 0)), _safe_int(getattr(message, "id", 0)))
     if _LAST_HASH.get(msg_key) == sig:
         return
     try:
-        await message.edit_text(clipped, reply_markup=kb, disable_web_page_preview=True)
+        await message.edit_text(
+            clipped,
+            reply_markup=kb,
+            parse_mode=enums.ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
         _LAST_HASH[msg_key] = sig
     except MessageNotModified:
         _LAST_HASH[msg_key] = sig
-    except Exception as exc:
-        logger.debug("edit fallback: %s", exc)
+    except Exception:
         try:
-            await message.reply_text(clipped, reply_markup=kb, disable_web_page_preview=True)
+            await message.reply_text(
+                clipped,
+                reply_markup=kb,
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
         except Exception:
             pass
 
@@ -256,25 +355,32 @@ def safe_ui(func: Callable) -> Callable:
             return await func(client, event, *args, **kwargs)
         except MessageNotModified:
             if isinstance(event, CallbackQuery):
-                await _safe_answer(event, "Already synchronized.")
+                await _safe_answer(event, "Already up to date.")
         except Exception as exc:
             logger.exception("UI handler fault in %s", func.__name__)
             card = (
-                f"🛡️ **CONTAINED FAULT // ZERO DATA LOSS**\n"
-                f"{DIV_WIDE}\n"
-                f"  CAUSE   `{_scrub(type(exc).__name__, 'Error', 36)}`\n"
-                f"  STATE   `{_radar_anchor(0, 1)} · batch untouched`\n"
-                f"  ACTION  `{_scrub(exc, 'Session & checkpoints preserved', 96)}`"
+                f"<b>🛡️ Safe Fault Recovery</b>\n"
+                f"{RULE}\n"
+                f"<blockquote>"
+                f"<b>What happened:</b> <code>{_esc(type(exc).__name__, 'Error', 48)}</code>\n"
+                f"<b>Details:</b> {_esc(exc, 'Checkpoints and vault kept.', 140)}\n"
+                f"<b>Data safety:</b> No saved sessions or checkpoints were lost."
+                f"</blockquote>"
             )
             kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("⌂ Return to Deck", callback_data="ui:home:0")]]
+                [[InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")]]
             )
             if isinstance(event, CallbackQuery):
                 await _safe_answer(event, "Recovered safely.", alert=True)
                 await _safe_edit(event.message, card, kb)
             else:
                 try:
-                    await event.reply_text(card, reply_markup=kb, disable_web_page_preview=True)
+                    await event.reply_text(
+                        card,
+                        reply_markup=kb,
+                        parse_mode=enums.ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
                 except Exception:
                     pass
 
@@ -328,62 +434,65 @@ def render_transfer_progress(
         total_n = max(1, _safe_int(total, 1))
         pct_n = max(0, min(100, _safe_int(pct, 0)))
         pace_f = max(0.5, _safe_float(pace_sec, 3.5))
-
-        kind = _scrub(media_kind, "media", 12)
-        src = _scrub(source_ref, "t.me/c/...", 32)
-        dst = _scrub(dest_ref, "DM", 24)
-        ckpt = f"#{_safe_int(last_ok_id)}" if last_ok_id is not None else "pending"
-        resume_str = "ON" if resume_enabled else "OFF"
-        filt = _scrub(filters_summary, "URL:ON · @ID:ON", 28)
-        thumb = _scrub(thumb_mode, "Default", 12)
-        backoff = _scrub(backoff_note, "none", 16)
-        quar = _scrub(quarantine_state, "CLEAR", 12)
-        cleanup = _scrub(cleanup_note, "downloads/ temp unlink on finish", 40)
-        state = _scrub(state_label, "IN-FLIGHT", 16)
-
-        if _safe_float(total_bytes, 0.0) > 0:
-            file_tail = f"{_fmt_mb(done_bytes)} / {_fmt_mb(total_bytes)} ({kind})"
-            eta = _fmt_eta(done_bytes, total_bytes, speed_bps)
-        else:
-            file_tail = f"streamed ({kind})"
-            eta = "n/a"
-
         spd = _safe_float(speed_bps, 0.0)
         rate_str = f"{spd / (1024 * 1024):.1f} MB/s" if spd > 0 else "idle"
 
-        lease_total_n = max(1, _safe_int(lease_total_sec, 3600))
-        if lease_left_sec is not None:
-            lease_str = f"Lease {max(0, _safe_int(lease_left_sec))}s/{lease_total_n}s left"
+        if _safe_float(total_bytes, 0.0) > 0:
+            done_mb = _fmt_mb(done_bytes)
+            total_mb = _fmt_mb(total_bytes)
+            file_extra = f"{done_mb:.1f}/{total_mb:.1f} MB · {rate_str} · ETA {_fmt_eta(done_bytes, total_bytes, speed_bps)}"
         else:
-            lease_str = "Lease active"
+            file_extra = f"{_esc(media_kind, 'media', 14)} · {rate_str}"
+
+        batch_extra = f"OK {ok_count} · SKIP {skip_count} · FAIL {fail_count}"
+        rails = _double_rail(
+            "File",
+            pct_n,
+            100,
+            "%",
+            "Batch",
+            done_n,
+            total_n,
+            "msgs",
+            primary_extra=file_extra,
+            secondary_extra=batch_extra,
+        )
+        ckpt = f"#{_safe_int(last_ok_id)}" if last_ok_id is not None else "Not saved yet"
+        lease_left = lease_left_sec if lease_left_sec is not None else lease_total_sec
+        mem_now = _cgroup_mem_mb()
+        if mem_now is None:
+            try:
+                mem_now = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+            except Exception:
+                mem_now = 0.0
 
         return (
-            f"📡 **STREAM `#{msg_n}` · {state}**          `[{pace_f:.1f}s PACE]`\n"
-            f"FILE   `{_glitch_anchor(pct_n)}`   {file_tail}\n"
-            f"BATCH  `{_rail_anchor(done_n, total_n)}`   OK: `{_safe_int(ok_count)}` · SKIP: `{_safe_int(skip_count)}` · FAIL: `{_safe_int(fail_count)}`\n"
-            f"{DIV_WIDE}\n"
-            f"  ROUTE      `{src} ──▶ {dst}`\n"
-            f"  RATE       `{rate_str} · ETA {eta} · Elapsed {_fmt_elapsed(elapsed_sec)}`\n"
-            f"  SLOT       `{_radar_anchor(slot_used, slot_cap)}` · `{lease_str}`\n"
-            f"  CHECKPT    `Last OK {ckpt} · Resume {resume_str} · Retry {_safe_int(retry_cur)}/{_safe_int(retry_max)}`\n"
-            f"  HYGIENE    `{filt} · Cap {_safe_int(caption_cap, 1024)}c · Thumb:{thumb}`\n"
-            f"  ERRORS     `{_safe_int(fail_count)}/{_safe_int(fail_cap, 200)} cap · Backoff: {backoff} · Quar: {quar}`\n"
-            f"  CLEANUP    `{cleanup}`\n"
-            f"  ABORT      Send `/cancel` for clean stop"
+            f"<b>📡 Saving Message #{msg_n}</b> — <code>{_esc(state_label, 'IN-FLIGHT', 20)}</code> <i>(every {pace_f:.1f}s)</i>\n"
+            f"{RULE}\n"
+            f"{rails}\n"
+            f"<blockquote>"
+            f"<b>From → To:</b> <code>{_esc(source_ref, 't.me/c/...', 36)}</code> → <code>{_esc(dest_ref, 'DM', 24)}</code>\n"
+            f"<b>Elapsed:</b> <code>{_fmt_elapsed(elapsed_sec)}</code> · <b>RAM:</b> <code>{mem_now:.1f}/{RENDER_RAM_MB:.0f} MB</code>\n"
+            f"<b>Worker Slots:</b> <code>{slot_used}/{slot_cap}</code> · <b>Lease Left:</b> <code>{max(0, _safe_int(lease_left))}s</code>\n"
+            f"<b>Resume Point:</b> <code>{ckpt}</code> · Auto-Resume: <code>{'ON' if resume_enabled else 'OFF'}</code> · Retries: <code>{retry_cur}/{retry_max}</code>\n"
+            f"<b>Caption Rules:</b> <code>{_esc(filters_summary, 'URL:ON · @ID:ON', 44)}</code> · Max <code>{caption_cap}</code> chars · Thumb: <code>{_esc(thumb_mode, 'Default', 12)}</code>\n"
+            f"<b>Safety:</b> Errors <code>{fail_count}/{fail_cap}</code> · Wait <code>{_esc(backoff_note, 'none', 18)}</code> · Vault <code>{_esc(quarantine_state, 'CLEAR', 12)}</code>\n"
+            f"<b>Disk Cleanup:</b> {_esc(cleanup_note, 'temp files deleted on finish', 48)}"
+            f"</blockquote>\n"
+            f"<i>Send /cancel to stop cleanly — already saved items stay safe.</i>"
         )[:4000]
-    except Exception as exc:
+    except Exception:
         return (
-            f"📡 **STREAM `#{_safe_int(msg_id, 0)}` · DEGRADED**\n"
-            f"{DIV_WIDE}\n"
-            f"  STATUS     `Fallback active ({_scrub(type(exc).__name__, 'err', 24)})`\n"
-            f"  ABORT      Send `/cancel` for clean stop"
+            f"<b>📡 Saving Message #{_safe_int(msg_id, 0)}</b> — <code>DEGRADED</code>\n"
+            f"{RULE}\n"
+            f"<i>Fallback progress active. Send /cancel to stop cleanly.</i>"
         )
 
 
 def _render_home(
     user_name: str,
     doc: dict | None,
-    coordinator: BatchCoordinator,
+    coordinator: BatchCoordinator | None,
     max_concurrent: int,
     free_limit: int,
     is_admin: bool,
@@ -392,106 +501,113 @@ def _render_home(
     doc = doc or {}
     is_pro = bool(doc.get("is_premium", False))
     used = _safe_int(doc.get("daily_usage", 0), 0)
-    keys_n = _key_count()
-    vault_ok = vault_configured()
-    enc_on = bool(doc.get("encrypt_session", False))
-    has_sess = bool(doc.get("session"))
-    slots_used = len(getattr(coordinator, "slots", {}))
+    snap = _collect_snapshot(coordinator)
 
-    vault_badge = "VAULT: ENC" if (enc_on and vault_ok) else ("STD" if has_sess else "OFFLINE")
-    quota_line = (
-        f"{used}/∞ (unlimited)"
-        if is_pro
-        else f"{_sub_bar(used, free_limit, style='rail')} · daily saves"
-    )
+    enc_on = bool(doc.get("encrypt_session", False))
+    vault_ok = vault_configured()
+    has_sess = bool(doc.get("session"))
+    if enc_on and vault_ok:
+        session_label = "Encrypted in Vault (safe)"
+    elif has_sess:
+        session_label = "Logged in (Standard mode)"
+    else:
+        session_label = "Not logged in (public links only)"
+
+    dump_target = f"Chat <code>{_esc(doc.get('dump_chat'))}</code>" if doc.get("dump_chat") else "This DM"
     url_s = "ON" if doc.get("strip_links", True) else "OFF"
     id_s = "ON" if doc.get("strip_handles", True) else "OFF"
-    thumb_s = _scrub(doc.get("thumb_mode", "Default"), "Default", 10)
-    dump_s = "Dump" if doc.get("dump_chat") else "DM"
+    thumb_s = _esc(doc.get("thumb_mode", "Default"), "Default", 16)
+
+    rails = _double_rail(
+        "Daily Quota",
+        used,
+        0 if is_pro else free_limit,
+        "saves",
+        "Render RAM",
+        snap["mem_used_mb"],
+        RENDER_RAM_MB,
+        "MB",
+        primary_extra="Unlimited" if is_pro else f"{max(0, free_limit - used)} left",
+        secondary_extra=snap["mem_source"],
+    )
 
     text = (
-        f"◈ **ORION RELAY // v2.8**          `[{'PRO' if is_pro else 'FREE'}] [512MB]`\n"
-        f"OP: **{_scrub(user_name, 'Operator', 18)}** · UID `{_safe_int(user_id)}`      `[{vault_badge}]`\n"
-        f"{DIV_WIDE}\n"
-        f"  QUOTA    `{quota_line}`\n"
-        f"  SLOTS    `{_sub_bar(slots_used, max_concurrent, style='radar')} · active jobs`\n"
-        f"{DIV}\n"
-        f"  INGEST   `Single t.me & ranges`     SCRUB  `URL:{url_s} · @ID:{id_s}`\n"
-        f"  TARGET   `{dump_s} · Thumb:{thumb_s}`       VAULT  `{keys_n} key(s) · 30d logs`"
+        f"<b>🏠 Home Dashboard</b> — <code>{'PREMIUM' if is_pro else 'FREE'}</code>\n"
+        f"{RULE}\n"
+        f"Hi <b>{_esc(user_name, 'User', 32)}</b> (ID: <code>{_safe_int(user_id)}</code>)\n\n"
+        f"{rails}\n"
+        f"<blockquote>"
+        f"<b>Active Jobs:</b> <code>{snap['slots_used']}/{max_concurrent}</code> · <b>Temp Folder:</b> <code>{snap['dl_mb']} MB</code>\n"
+        f"<b>Account Session:</b> {session_label}\n"
+        f"<b>Forward Target:</b> {dump_target} · <b>Thumb:</b> <code>{thumb_s}</code>\n"
+        f"<b>Text Cleanup:</b> Links <code>{url_s}</code> · @Handles <code>{id_s}</code> · <b>Keys:</b> <code>{_key_count()}</code>\n"
+        f"<b>Last Batch:</b> <code>{snap['copied']}</code> ok, <code>{snap['skipped']}</code> skip (<code>{snap['hit_rate']}%</code> hit, <code>{snap['last_reason']}</code>)\n"
+        f"<b>Pacing &amp; Floods:</b> <code>{snap['pacing_min']:.0f}-{snap['pacing_max']:.0f}s</code> · <code>{snap['flood_hits']}</code> hits"
+        f"</blockquote>\n"
+        f"<i>Send any <code>https://t.me/...</code> link or range (e.g. 100-110) to start.</i>"
     )
+
     rows = [
         [
-            InlineKeyboardButton("🔐 Vault & Auth", callback_data="ui:session:view"),
-            InlineKeyboardButton("⚙️ Pipeline", callback_data="ui:settings:view"),
+            InlineKeyboardButton("🔐 Session & Login", callback_data="ui:session:view"),
+            InlineKeyboardButton("⚙️ Cleanup & Rules", callback_data="ui:settings:view"),
         ],
         [
-            InlineKeyboardButton("💎 Plan & Quota", callback_data="ui:plan:view"),
-            InlineKeyboardButton("📘 Guide", callback_data="ui:help:view"),
+            InlineKeyboardButton("💎 Quota & Plan", callback_data="ui:plan:view"),
+            InlineKeyboardButton("📘 How It Works", callback_data="ui:help:view"),
         ],
     ]
     if is_admin:
-        rows.append([InlineKeyboardButton("🛰️ Telemetry Ops", callback_data="ui:ops:view")])
+        rows.append([InlineKeyboardButton("🛰️ Server Health & Ops", callback_data="ui:ops:view")])
     return text, InlineKeyboardMarkup(rows)
 
 
-def _render_session(
-    doc: dict | None,
-    armed: str | None = None,
-) -> tuple[str, InlineKeyboardMarkup]:
+def _render_session(doc: dict | None, armed: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     raw_sess = doc.get("session")
     enc_pref = bool(doc.get("encrypt_session", False))
     quarantined = bool(doc.get("session_quarantined", False))
-    keys_n = _key_count()
-    fp = _token_fingerprint(raw_sess)
-
     try:
         decoded, status = decode_stored_session(raw_sess)
     except Exception:
         decoded, status = None, "decoder_error"
 
-    link_state = (
-        "⛔ Quarantined"
-        if quarantined
-        else ("● Connected" if decoded else ("▲ Key Mismatch" if raw_sess else "○ Not Logged In"))
-    )
+    if quarantined:
+        state_txt = "⛔ Quarantined (paused for safety)"
+    elif decoded:
+        state_txt = "🟢 Connected & readable"
+    elif raw_sess:
+        state_txt = "🟡 Key mismatch (session kept safe)"
+    else:
+        state_txt = "⚪ Not logged in"
+
     arm_note = (
-        f"\n  ⚠️ **Confirm:** Tap again within 20s to switch to `{armed.upper()}`."
+        f"\n<b>⚠️ Confirm:</b> Tap again within 20s to switch to <b>{armed.upper()}</b>."
         if armed
         else ""
     )
-
     text = (
-        f"🔐 **VAULT PASSPORT // SESSION DIAGNOSTICS**\n"
-        f"Status: `{link_state}` · Mode: `{'Encrypted (enc:)' if enc_pref else 'Standard'}`\n"
-        f"{DIV_WIDE}\n"
-        f"  [✓] MultiFernet Keyring    `{keys_n} active key(s) · rotation ready`\n"
-        f"  [✓] Decoder State        `{_scrub(status, 'idle', 24)}`\n"
-        f"  [✓] Masked Fingerprint     `{fp} · never logged raw`\n"
-        f"  [{'!' if quarantined else '✓'}] Quarantine Gate        `{'HELD FOR REVIEW' if quarantined else 'CLEAR · 0 flags'}`\n"
-        f"{DIV}\n"
-        f"  Wrong/missing key blocks reads safely without deleting stored sessions.{arm_note}"
+        f"<b>🔐 Session &amp; Vault</b>\n{RULE}\n"
+        f"<blockquote>"
+        f"<b>Status:</b> {state_txt}\n"
+        f"<b>Storage Mode:</b> <code>{'Encrypted (enc:)' if enc_pref else 'Standard'}</code> · <b>Keys:</b> <code>{_key_count()}</code>\n"
+        f"<b>Decoder:</b> <code>{_esc(status, 'idle', 24)}</code> · <b>Fingerprint:</b> <code>{_token_fingerprint(raw_sess)}</code>\n"
+        f"<b>Quarantine Note:</b> {_esc(doc.get('session_quarantine_reason') or 'None', 'None', 80)}"
+        f"</blockquote>{arm_note}"
     )
-
     swap_cb = "ui:session:std" if enc_pref else "ui:session:enc"
     swap_lbl = (
-        "⚠️ Confirm Standard Mode"
+        "⚠️ Confirm Standard"
         if armed == "std"
-        else (
-            "⚠️ Confirm Vault Encryption"
-            if armed == "enc"
-            else ("⇄ Switch to Standard" if enc_pref else "⇄ Enable Vault Encryption")
-        )
+        else ("⚠️ Confirm Vault" if armed == "enc" else ("⇄ Standard Mode" if enc_pref else "⇄ Vault Encryption"))
     )
     rows = [[InlineKeyboardButton(swap_lbl, callback_data=swap_cb)]]
     if quarantined:
         rows.append([InlineKeyboardButton("🩹 Clear Quarantine", callback_data="ui:session:unq")])
-    rows.append(
-        [
-            InlineKeyboardButton("🔄 Sync", callback_data="ui:session:view"),
-            InlineKeyboardButton("⌂ Deck", callback_data="ui:home:0"),
-        ]
-    )
+    rows.append([
+        InlineKeyboardButton("🔄 Refresh", callback_data="ui:session:view"),
+        InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
+    ])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -499,158 +615,152 @@ def _render_settings(doc: dict | None) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     strip_links = bool(doc.get("strip_links", True))
     strip_handles = bool(doc.get("strip_handles", True))
-    thumb_mode = _scrub(doc.get("thumb_mode", "Default"), "Default", 16)
-    dump_chat = _scrub(doc.get("dump_chat") or "Current DM", "Current DM", 24)
-
+    thumb_mode = _esc(doc.get("thumb_mode", "Default"), "Default", 20)
+    dump_chat = _esc(doc.get("dump_chat") or "Current DM", "Current DM", 32)
+    del_n = len(doc.get("delete_words") or [])
+    rep_n = len(doc.get("replace_words") or {})
     text = (
-        f"⚙️ **EXTRACTION PIPELINE // ACTIVE RULESET**\n"
-        f"{DIV_WIDE}\n"
-        f"  Link Scrub    `{'ON' if strip_links else 'OFF'}`        Strips http/https & t.me refs\n"
-        f"  @Handles      `{'ON' if strip_handles else 'OFF'}`        Removes @usernames in captions\n"
-        f"  Thumbnails    `{thumb_mode}`   Media preview policy\n"
-        f"  Destination   `{dump_chat}`  Use /setchat for dump channel\n"
-        f"{DIV}\n"
-        f"  CAPS  `1024 chars/caption · <=20 regex rules · safe UTF-8`"
+        f"<b>⚙️ Cleanup &amp; Rules</b>\n{RULE}\n"
+        f"<blockquote>"
+        f"<b>Remove Links:</b> <code>{'ON' if strip_links else 'OFF'}</code> · <b>Remove @Handles:</b> <code>{'ON' if strip_handles else 'OFF'}</code>\n"
+        f"<b>Thumbnail:</b> <code>{thumb_mode}</code> · <b>Forward To:</b> <code>{dump_chat}</code>\n"
+        f"<b>Word Lists:</b> <code>{del_n}</code> delete rules · <code>{rep_n}</code> replace rules"
+        f"</blockquote>"
     )
     rows = [
         [
-            InlineKeyboardButton(
-                f"Links: {'ON' if strip_links else 'OFF'}",
-                callback_data="ui:settings:toggle_links",
-            ),
-            InlineKeyboardButton(
-                f"@Handles: {'ON' if strip_handles else 'OFF'}",
-                callback_data="ui:settings:toggle_handles",
-            ),
+            InlineKeyboardButton(f"Links: {'ON' if strip_links else 'OFF'}", callback_data="ui:settings:toggle_links"),
+            InlineKeyboardButton(f"@Handles: {'ON' if strip_handles else 'OFF'}", callback_data="ui:settings:toggle_handles"),
         ],
-        [InlineKeyboardButton("🖼️ Cycle Thumb Mode", callback_data="ui:settings:toggle_thumb")],
-        [InlineKeyboardButton("⌂ Deck", callback_data="ui:home:0")],
+        [InlineKeyboardButton("🖼️ Toggle Thumb Mode", callback_data="ui:settings:toggle_thumb")],
+        [InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")],
     ]
     return text, InlineKeyboardMarkup(rows)
 
 
-def _render_plan(
-    doc: dict | None,
-    free_limit: int,
-    max_batch: int,
-) -> tuple[str, InlineKeyboardMarkup]:
+def _render_plan(doc: dict | None, free_limit: int, max_batch: int) -> tuple[str, InlineKeyboardMarkup]:
     doc = doc or {}
     is_pro = bool(doc.get("is_premium", False))
     used = _safe_int(doc.get("daily_usage", 0), 0)
-    expiry = _scrub(
-        doc.get("premium_expiry") or ("Active" if is_pro else "Free Tier"),
-        "Free Tier",
-        32,
+    expiry = _esc(doc.get("premium_expiry") or ("Active" if is_pro else "Free Tier"), "Free Tier", 48)
+    rails = _double_rail(
+        "Daily Quota",
+        used,
+        0 if is_pro else free_limit,
+        "saves",
+        "Batch Cap",
+        max_batch,
+        max(max_batch, 50),
+        "msgs",
+        primary_extra="Unlimited" if is_pro else f"{max(0, free_limit - used)} left",
+        secondary_extra="per range",
     )
-    remaining = max(0, free_limit - used)
-
-    if is_pro:
-        spend_line = f"{used}/∞ (unlimited daily saves)"
-        rem_line = "Unlimited saves active"
-    else:
-        spend_line = _sub_bar(used, free_limit, style="rail")
-        rem_line = f"{remaining} saves left before throttle"
-
     text = (
-        f"💎 **ENTITLEMENT LEDGER // QUOTA & CAPS**\n"
-        f"Tier: `{'PRO' if is_pro else 'FREE'}` · Validity: `{expiry}`\n"
-        f"{DIV_WIDE}\n"
-        f"  Daily Spend   `{spend_line}`\n"
-        f"  Remaining     `{rem_line}`\n"
-        f"  Batch Cap     `{max_batch} messages per single range`\n"
-        f"  Checkpoint    `Auto-saves last verified message ID`"
+        f"<b>💎 Quota &amp; Plan</b>\n{RULE}\n{rails}\n"
+        f"<blockquote><b>Tier:</b> <code>{'PREMIUM' if is_pro else 'FREE'}</code> · <b>Expiry:</b> <code>{expiry}</code></blockquote>"
     )
-    rows = [
+    return text, InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🔄 Refresh", callback_data="ui:plan:view"),
-            InlineKeyboardButton("⌂ Deck", callback_data="ui:home:0"),
+            InlineKeyboardButton("🏠 Home", callback_data="ui:home:0"),
         ]
-    ]
-    return text, InlineKeyboardMarkup(rows)
+    ])
 
 
 def _render_help() -> tuple[str, InlineKeyboardMarkup]:
     text = (
-        f"📘 **SYSTEM REFERENCE // ORION RELAY v2.8**\n"
-        f"{DIV_WIDE}\n"
-        f"  `/login`      Connect Telegram session\n"
-        f"  `/session`    Manage Vault encryption & health\n"
-        f"  `/logout`     Disconnect active session\n"
-        f"  `/cancel`     Abort running batch safely\n"
-        f"  `/settings`   Configure filters, thumb & target\n"
-        f"  `/myplan`     Inspect daily quota & batch cap"
+        f"<b>📘 How It Works</b>\n{RULE}\n"
+        "<blockquote>"
+        "<b>1. Public posts:</b> Send any <code>https://t.me/...</code> link.\n"
+        "<b>2. Private/restricted:</b> Run <code>/login</code>, then send a link or range like <code>100-110</code>.\n"
+        "<b>3. Controls:</b> <code>/session</code> · <code>/settings</code> · <code>/setchat</code> · <code>/myplan</code> · <code>/cancel</code> · <code>/ops</code>"
+        "</blockquote>"
     )
-    return text, InlineKeyboardMarkup(
-        [[InlineKeyboardButton("⌂ Deck", callback_data="ui:home:0")]]
-    )
+    return text, InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")]])
 
 
 async def _render_ops(
     db_client: Any,
     users_col: Any,
     audit_col: Any,
-    coordinator: BatchCoordinator,
+    coordinator: BatchCoordinator | None,
     max_concurrent: int,
     mode: str = "view",
 ) -> tuple[str, InlineKeyboardMarkup]:
+    snap = _collect_snapshot(coordinator)
+    lag_ms = await _loop_lag_ms()
     try:
-        latency = await ping_db_ms(db_client)
+        latency = await ping_db_ms(db_client) if db_client is not None else None
     except Exception:
-        latency = -1
+        latency = None
     try:
-        _, aged = coordinator.sweep_stale()
+        total_users = await users_col.count_documents({}) if users_col is not None else -1
+        prem_users = await users_col.count_documents({"is_premium": True}) if users_col is not None else -1
+        q_count = await users_col.count_documents({"session_quarantined": True}) if users_col is not None else -1
+        enc_users = await users_col.count_documents({"encrypt_session": True}) if users_col is not None else -1
     except Exception:
-        aged = []
-    try:
-        total_users = await users_col.count_documents({})
-        prem_users = await users_col.count_documents({"is_premium": True})
-        q_count = await users_col.count_documents({"session_quarantined": True})
-    except Exception:
-        total_users = prem_users = q_count = -1
+        total_users = prem_users = q_count = enc_users = -1
 
-    slots_used = len(getattr(coordinator, "slots", {}))
-    ping_ceiling = max(latency, 250) if latency > 0 else 250
+    enc_pct = round((enc_users / total_users) * 100, 1) if total_users > 0 and enc_users >= 0 else 0.0
+    ping_val = latency if latency is not None else 0.0
+    rails = _double_rail(
+        "Render RAM",
+        snap["mem_used_mb"],
+        RENDER_RAM_MB,
+        "MB",
+        "DB Ping",
+        ping_val,
+        DB_PING_BUDGET_MS,
+        "ms",
+        primary_extra=f"RSS {snap['rss_mb']} · /tmp {snap['disk_free_gb']} GB free",
+        secondary_extra="OK" if latency is not None else "err",
+    )
+
+    if mode == "analytics":
+        text = (
+            f"<b>📈 Render Analytics</b>\n{RULE}\n{rails}\n"
+            f"<blockquote>"
+            f"<b>Event Loop Lag:</b> <code>{lag_ms} ms</code> · <b>Downloads:</b> <code>{snap['dl_mb']} MB</code>\n"
+            f"<b>Vault Coverage:</b> <code>{enc_users}/{total_users}</code> ({enc_pct}%) · <b>Quarantined:</b> <code>{q_count}</code>\n"
+            f"<b>Pacing:</b> <code>{snap['pacing_min']:.0f}-{snap['pacing_max']:.0f}s</code> · <b>Flood Hits:</b> <code>{snap['flood_hits']}</code> (last {snap['last_wait']}s)\n"
+            f"<b>Last Batch:</b> <code>{snap['copied']}</code> ok / <code>{snap['skipped']}</code> skip (<code>{snap['hit_rate']}%</code> hit, <code>{snap['last_reason']}</code>)"
+            f"</blockquote>"
+        )
+        return text, InlineKeyboardMarkup([
+            [InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]
+        ])
 
     if mode == "audit" and audit_col is not None:
         try:
             entries = [d async for d in audit_col.find().sort("_id", -1).limit(6)]
-            lines = (
-                "\n".join(
-                    f"  • `{_scrub(e.get('action'), 'event', 16)}` · actor `{_scrub(e.get('actor_id'), '0', 12)}` · target `{_scrub(e.get('target_id') or '-', '0', 12)}`"
-                    for e in entries
-                )
-                or "  • `No recent audit events`"
-            )
+            lines = "\n".join(
+                f"• <code>{_esc(e.get('action'), 'event', 24)}</code> · actor <code>{_esc(e.get('actor_id'), '0', 16)}</code> · target <code>{_esc(e.get('target_id') or '-', '0', 16)}</code>"
+                for e in entries
+            ) or "• No recent audit events."
         except Exception:
-            lines = "  • `Unable to read audit log`"
-        text = (
-            f"🧾 **AUDIT LOG // LAST 6 EVENTS**\n"
-            f"Retention: `30 days` · DB Ping: `{latency} ms`\n"
-            f"{DIV_WIDE}\n"
-            f"{lines}"
-        )
-        return text, InlineKeyboardMarkup(
-            [[InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]]
+            lines = "• Unable to read audit log."
+        return (
+            f"<b>🧾 Audit Log (30d TTL)</b>\n{RULE}\n<blockquote>{lines}</blockquote>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("◀ Back to Ops", callback_data="ui:ops:view")]]),
         )
 
     text = (
-        f"🛰️ **OPS TELEMETRY // RENDER 512MB NODE**\n"
-        f"{DIV_WIDE}\n"
-        f"  NET & DB      `{_sub_bar(max(latency, 0), ping_ceiling, style='radar', unit='ms')}`\n"
-        f"  POOL          `{_sub_bar(slots_used, max_concurrent, style='radar')} · stale TTL: 1h`\n"
-        f"  ROSTER        `{total_users} users · {prem_users} PRO · {q_count} QUAR · {len(aged)} AGED`\n"
-        f"  DISK & RING   `downloads/ sweep ON · audit TTL 30d`\n"
-        f"  GUARDS        `@safe_ui · 0.45s tap · 20s arm`"
+        f"<b>🛰️ Server Health &amp; Ops</b>\n{RULE}\n{rails}\n"
+        f"<blockquote>"
+        f"<b>Slots:</b> <code>{snap['slots_used']}/{max_concurrent}</code> · <b>Loop Lag:</b> <code>{lag_ms} ms</code>\n"
+        f"<b>Users:</b> <code>{total_users}</code> · <b>Pro:</b> <code>{prem_users}</code> · <b>Vault:</b> <code>{enc_pct}%</code> · <b>Quar:</b> <code>{q_count}</code>"
+        f"</blockquote>"
     )
     rows = [
         [
+            InlineKeyboardButton("📈 Analytics", callback_data="ui:ops:analytics"),
             InlineKeyboardButton("🧹 Sweep Slots", callback_data="ui:ops:sweep"),
-            InlineKeyboardButton("🧾 Audit Log", callback_data="ui:ops:audit"),
         ],
         [
+            InlineKeyboardButton("🧾 Audit Log", callback_data="ui:ops:audit"),
             InlineKeyboardButton("🔄 Refresh", callback_data="ui:ops:view"),
-            InlineKeyboardButton("⌂ Deck", callback_data="ui:home:0"),
         ],
+        [InlineKeyboardButton("🏠 Home", callback_data="ui:home:0")],
     ]
     return text, InlineKeyboardMarkup(rows)
 
@@ -661,7 +771,7 @@ def register_ui_handlers(
     db_client: Any,
     users_col: Any,
     audit_col: Any,
-    coordinator: BatchCoordinator,
+    coordinator: BatchCoordinator | None,
     admins: set[int],
     owner_id: int,
     free_limit: int = 10,
@@ -672,29 +782,19 @@ def register_ui_handlers(
 
     async def _load_user(uid: int) -> dict[str, Any]:
         try:
+            if users_col is None:
+                return {"id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
             doc = await users_col.find_one({"id": uid})
             if not doc:
-                doc = {
-                    "id": uid,
-                    "encrypt_session": False,
-                    "strip_links": True,
-                    "strip_handles": True,
-                }
+                doc = {"id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
                 await users_col.update_one({"id": uid}, {"$setOnInsert": doc}, upsert=True)
             return doc
         except Exception:
-            return {
-                "id": uid,
-                "encrypt_session": False,
-                "strip_links": True,
-                "strip_handles": True,
-            }
+            return {"id": uid, "encrypt_session": False, "strip_links": True, "strip_handles": True}
 
     @app.on_message(
         filters.private
-        & filters.command(
-            ["start", "help", "session", "settings", "myplan", "premium", "ops"]
-        )
+        & filters.command(["start", "help", "session", "settings", "myplan", "premium", "ops"])
     )
     @safe_ui
     async def ui_command_router(client: Client, message: Message) -> None:
@@ -707,15 +807,7 @@ def register_ui_handlers(
         is_adm = _is_admin(uid, admin_set, owner_id)
 
         if cmd == "start":
-            text, kb = _render_home(
-                user.first_name or "Operator",
-                doc,
-                coordinator,
-                max_concurrent,
-                free_limit,
-                is_adm,
-                user_id=uid,
-            )
+            text, kb = _render_home(user.first_name or "User", doc, coordinator, max_concurrent, free_limit, is_adm, uid)
         elif cmd == "help":
             text, kb = _render_help()
         elif cmd == "session":
@@ -726,23 +818,13 @@ def register_ui_handlers(
             text, kb = _render_plan(doc, free_limit, max_batch)
         elif cmd == "ops":
             if not is_adm:
-                await message.reply_text("⛔ **Admin access required.**")
+                await message.reply_text("⛔ Admin access required.")
                 return
-            text, kb = await _render_ops(
-                db_client, users_col, audit_col, coordinator, max_concurrent
-            )
+            text, kb = await _render_ops(db_client, users_col, audit_col, coordinator, max_concurrent)
         else:
-            text, kb = _render_home(
-                user.first_name or "Operator",
-                doc,
-                coordinator,
-                max_concurrent,
-                free_limit,
-                is_adm,
-                user_id=uid,
-            )
+            text, kb = _render_home(user.first_name or "User", doc, coordinator, max_concurrent, free_limit, is_adm, uid)
 
-        await message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+        await message.reply_text(text, reply_markup=kb, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=True)
 
     @app.on_callback_query(filters.regex(r"^ui:"))
     @safe_ui
@@ -759,138 +841,83 @@ def register_ui_handlers(
         parts = raw_data.split(":", 2)
         section = parts[1] if len(parts) > 1 else "home"
         action = parts[2] if len(parts) > 2 else "view"
-
         doc = await _load_user(uid)
         is_adm = _is_admin(uid, admin_set, owner_id)
 
         if section == "home":
-            text, kb = _render_home(
-                user.first_name or "Operator",
-                doc,
-                coordinator,
-                max_concurrent,
-                free_limit,
-                is_adm,
-                user_id=uid,
-            )
-            await _safe_answer(query, "Command deck synced.")
-
+            text, kb = _render_home(user.first_name or "User", doc, coordinator, max_concurrent, free_limit, is_adm, uid)
+            await _safe_answer(query, "Home synced.")
         elif section == "help":
             text, kb = _render_help()
             await _safe_answer(query)
-
         elif section == "session":
             armed = None
             if action in ("enc", "std"):
                 target_enc = action == "enc"
                 if target_enc and not vault_configured():
-                    await _safe_answer(
-                        query, "Set SESSION_ENC_KEY in Render env first.", alert=True
-                    )
+                    await _safe_answer(query, "Set SESSION_ENC_KEY first.", alert=True)
                     return
                 if doc.get("session") and not _arm_confirm(uid, f"sess:{action}"):
                     armed = action
-                    await _safe_answer(query, "Tap again to confirm mode change.")
+                    await _safe_answer(query, "Tap again within 20s to confirm.")
                 else:
-                    try:
-                        plain, _ = decode_stored_session(doc.get("session"))
-                        new_stored = (
-                            encode_session_for_storage(plain, encrypt=target_enc)
-                            if plain
-                            else doc.get("session")
-                        )
-                        await users_col.update_one(
-                            {"id": uid},
-                            {"$set": {"encrypt_session": target_enc, "session": new_stored}},
-                        )
-                        doc["encrypt_session"] = target_enc
-                        doc["session"] = new_stored
-                        await _safe_answer(
-                            query,
-                            f"Storage switched to {'Encrypted' if target_enc else 'Standard'}.",
-                        )
-                    except Exception as exc:
-                        await _safe_answer(
-                            query, f"Switch failed: {_scrub(exc, '', 80)}", alert=True
-                        )
+                    plain, _ = decode_stored_session(doc.get("session"))
+                    new_stored = encode_session_for_storage(plain, encrypt=target_enc) if plain else doc.get("session")
+                    if users_col is not None:
+                        await users_col.update_one({"id": uid}, {"$set": {"encrypt_session": target_enc, "session": new_stored}})
+                    doc["encrypt_session"] = target_enc
+                    doc["session"] = new_stored
+                    await _safe_answer(query, f"Switched to {'Encrypted' if target_enc else 'Standard'}.")
             elif action == "unq":
-                try:
-                    await users_col.update_one(
-                        {"id": uid}, {"$set": {"session_quarantined": False}}
-                    )
-                    doc["session_quarantined"] = False
-                    await _safe_answer(query, "Quarantine flag cleared.")
-                except Exception:
-                    await _safe_answer(query, "Unable to clear quarantine.", alert=True)
+                if users_col is not None:
+                    await users_col.update_one({"id": uid}, {"$set": {"session_quarantined": False, "session_quarantine_reason": None}})
+                doc["session_quarantined"] = False
+                doc["session_quarantine_reason"] = None
+                await _safe_answer(query, "Quarantine cleared.")
             else:
-                await _safe_answer(query, "Session status synced.")
+                await _safe_answer(query)
             text, kb = _render_session(doc, armed=armed)
-
         elif section == "settings":
             field_map = {
                 "toggle_links": ("strip_links", not bool(doc.get("strip_links", True))),
-                "toggle_handles": (
-                    "strip_handles",
-                    not bool(doc.get("strip_handles", True)),
-                ),
-                "toggle_thumb": (
-                    "thumb_mode",
-                    "Custom" if doc.get("thumb_mode", "Default") == "Default" else "Default",
-                ),
+                "toggle_handles": ("strip_handles", not bool(doc.get("strip_handles", True))),
+                "toggle_thumb": ("thumb_mode", "Custom" if doc.get("thumb_mode", "Default") == "Default" else "Default"),
             }
             if action in field_map:
                 field, val = field_map[action]
-                try:
+                if users_col is not None:
                     await users_col.update_one({"id": uid}, {"$set": {field: val}})
-                    doc[field] = val
-                    await _safe_answer(query, "Pipeline updated.")
-                except Exception:
-                    await _safe_answer(query, "Could not save setting.")
+                doc[field] = val
+                await _safe_answer(query, "Setting saved.")
             else:
                 await _safe_answer(query)
             text, kb = _render_settings(doc)
-
         elif section == "plan":
             text, kb = _render_plan(doc, free_limit, max_batch)
             await _safe_answer(query, "Quota refreshed.")
-
         elif section == "ops":
             if not is_adm:
                 await _safe_answer(query, "Admin access required.", alert=True)
                 return
             mode = "view"
             if action == "sweep":
-                try:
+                cleared = []
+                if coordinator is not None and hasattr(coordinator, "sweep_stale"):
                     cleared, _ = coordinator.sweep_stale()
-                    if db_client is not None and hasattr(db_client, "command"):
-                        await record_audit(
-                            db_client,
-                            actor_id=uid,
-                            action="ops_sweep",
-                            detail=f"cleared={len(cleared)}",
-                        )
-                    await _safe_answer(query, f"Swept {len(cleared)} stale slots.")
-                except Exception:
-                    await _safe_answer(query, "Sweep failed.", alert=True)
+                if db_client is not None and hasattr(db_client, "command"):
+                    await record_audit(db_client, actor_id=uid, action="ops_sweep", detail=f"cleared={len(cleared)}")
+                await _safe_answer(query, f"Swept {len(cleared)} stale slots.")
             elif action == "audit":
                 mode = "audit"
                 await _safe_answer(query)
+            elif action == "analytics":
+                mode = "analytics"
+                await _safe_answer(query, "Analytics computed.")
             else:
-                await _safe_answer(query, "Telemetry refreshed.")
-            text, kb = await _render_ops(
-                db_client, users_col, audit_col, coordinator, max_concurrent, mode=mode
-            )
-
+                await _safe_answer(query, "Refreshed.")
+            text, kb = await _render_ops(db_client, users_col, audit_col, coordinator, max_concurrent, mode=mode)
         else:
-            text, kb = _render_home(
-                user.first_name or "Operator",
-                doc,
-                coordinator,
-                max_concurrent,
-                free_limit,
-                is_adm,
-                user_id=uid,
-            )
+            text, kb = _render_home(user.first_name or "User", doc, coordinator, max_concurrent, free_limit, is_adm, uid)
             await _safe_answer(query)
 
         await _safe_edit(query.message, text, kb)
