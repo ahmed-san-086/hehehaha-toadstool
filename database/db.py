@@ -1,305 +1,553 @@
+from __future__ import annotations
+
 import datetime
+import logging
+import os
+from typing import Any
+
 import motor.motor_asyncio
+
 from cantarella.session_vault import (
     decode_stored_session,
-    encode_for_mode,
-    maybe_quarantine_session,
-    toggle_server_vault,
-    vault_configured,
+    encode_session_for_storage,
 )
-from config import DB_NAME, DB_URI
-from database.db_reliability import ensure_indexes, ping_db_ms, record_audit, save_checkpoint
-from logger import LOGGER
+from database.db_reliability import (
+    ensure_audit_indexes,
+    ping_db_ms,
+    record_audit,
+)
 
-logger = LOGGER(__name__)
+logger = logging.getLogger(__name__)
+
+FREE_DAILY_LIMIT = int(os.environ.get("FREE_DAILY_LIMIT", "10"))
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _today_utc_str() -> str:
+    return _utcnow().strftime("%Y-%m-%d")
 
 
 class Database:
+    def __init__(self, uri: str, db_name: str = "cantarella_bot") -> None:
+        self.uri = uri
+        self.db_name = db_name
+        self.client = motor.motor_asyncio.AsyncIOMotorClient(uri)
+        self.db = self.client[db_name]
+        self.col = self.db["users"]
+        self.audit_col = self.db["audit_logs"]
 
-    def __init__(self, uri, database_name):
-        self._client = motor.motor_asyncio.AsyncIOMotorClient(uri)
-        self.db = self._client[database_name]
-        self.col = self.db.users
-        self.audit_col = self.db.admin_audit
+    async def ensure_indexes(self) -> None:
+        try:
+            await self.col.create_index("id", unique=True)
+            await ensure_audit_indexes(self.db)
+        except Exception as exc:
+            logger.debug("ensure_indexes fallback: %s", exc)
 
-    def new_user(self, id, name):
-        return dict(
-            id=id,
-            name=name,
-            session=None,
-            encrypt_session=False,
-            session_quarantined=False,
-            daily_usage=0,
-            limit_reset_time=None,
-        )
-
-    async def bootstrap_reliability(self):
-        return await ensure_indexes(self.db)
-
-    async def ping_ms(self):
+    async def ping_ms(self) -> float | None:
         return await ping_db_ms(self.db)
 
-    async def audit(self, actor_id: int, action: str, target_id=None, detail: str = ""):
-        await record_audit(self.db, actor_id=actor_id, action=action, target_id=target_id, detail=detail)
+    async def audit(
+        self,
+        actor_id: int | str,
+        action: str,
+        target_id: int | str | None = None,
+        detail: str = "",
+    ) -> bool:
+        return await record_audit(
+            self.db,
+            actor_id=actor_id,
+            action=action,
+            target_id=target_id,
+            detail=detail,
+        )
 
-    async def add_user(self, id, name):
-        user = self.new_user(id, name)
-        await self.col.insert_one(user)
-        logger.info(f"New user added to DB: {id} - {name}")
+    async def is_user_exist(self, user_id: int) -> bool:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"_id": 1})
+            return doc is not None
+        except Exception as exc:
+            logger.debug("is_user_exist fallback: %s", exc)
+            return False
 
-    async def is_user_exist(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return bool(user)
+    async def add_user(self, user_id: int, name: str = "User") -> None:
+        try:
+            uid = int(user_id)
+            now = _utcnow()
+            defaults = {
+                "id": uid,
+                "name": str(name or "User")[:80],
+                "joined_at": now,
+                "is_premium": False,
+                "premium_expiry": None,
+                "daily_usage": 0,
+                "daily_usage_date": _today_utc_str(),
+                "total_saves": 0,
+                "is_banned": False,
+                "dump_chat": None,
+                "caption": None,
+                "thumbnail": None,
+                "thumb_mode": "Default",
+                "strip_links": True,
+                "strip_handles": True,
+                "delete_words": [],
+                "replace_words": {},
+                "session": None,
+                "encrypt_session": False,
+                "session_quarantined": False,
+                "session_quarantine_reason": None,
+                "batch_checkpoint": None,
+                "batch_failed_ids": [],
+            }
+            await self.col.update_one({"id": uid}, {"$setOnInsert": defaults}, upsert=True)
+        except Exception as exc:
+            logger.debug("add_user fallback: %s", exc)
 
-    async def total_users_count(self):
-        return await self.col.count_documents({})
+    async def total_users_count(self) -> int:
+        try:
+            return int(await self.col.count_documents({}))
+        except Exception:
+            return 0
 
     async def get_all_users(self):
-        return self.col.find({})
+        try:
+            return self.col.find({})
+        except Exception:
+            return []
 
-    async def delete_user(self, user_id):
-        await self.col.delete_many({"id": int(user_id)})
-        logger.info(f"User deleted from DB: {user_id}")
+    async def is_banned(self, user_id: int) -> bool:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"is_banned": 1})
+            return bool(doc and doc.get("is_banned", False))
+        except Exception:
+            return False
 
-    async def set_session(self, id, session, explicit_clear: bool = False):
-        uid = int(id)
-        if session is None:
-            if not explicit_clear:
-                return
+    async def set_ban(self, user_id: int, banned: bool) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"is_banned": bool(banned)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("set_ban fallback: %s", exc)
+
+    async def check_premium(self, user_id: int) -> bool:
+        try:
+            doc = await self.col.find_one(
+                {"id": int(user_id)},
+                {"is_premium": 1, "premium_expiry": 1},
+            )
+            if not doc or not doc.get("is_premium"):
+                return False
+            expiry = doc.get("premium_expiry")
+            if not expiry:
+                return True
+            if isinstance(expiry, datetime.datetime):
+                exp_dt = expiry if expiry.tzinfo else expiry.replace(tzinfo=datetime.timezone.utc)
+                if _utcnow() > exp_dt:
+                    await self.remove_premium(user_id)
+                    return False
+                return True
+            if isinstance(expiry, datetime.date):
+                if _utcnow().date() > expiry:
+                    await self.remove_premium(user_id)
+                    return False
+                return True
+            parsed = datetime.datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            if _utcnow() > parsed:
+                await self.remove_premium(user_id)
+                return False
+            return True
+        except Exception:
+            return False
+
+    async def add_premium(self, user_id: int, expiry: Any) -> None:
+        try:
+            if isinstance(expiry, datetime.datetime) and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=datetime.timezone.utc)
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"is_premium": True, "premium_expiry": expiry}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("add_premium fallback: %s", exc)
+
+    async def remove_premium(self, user_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"is_premium": False, "premium_expiry": None}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("remove_premium fallback: %s", exc)
+
+    async def _sync_utc_day(self, user_id: int) -> dict[str, Any]:
+        uid = int(user_id)
+        today = _today_utc_str()
+        doc = await self.col.find_one(
+            {"id": uid},
+            {"daily_usage": 1, "daily_usage_date": 1, "is_premium": 1},
+        ) or {}
+        if doc.get("daily_usage_date") != today:
             await self.col.update_one(
                 {"id": uid},
-                {"$set": {"session": None, "session_quarantined": False, "session_quarantine_reason": None}},
+                {"$set": {"daily_usage": 0, "daily_usage_date": today}},
+                upsert=True,
             )
-            return
-        if not str(session).strip():
-            return
-        doc = await self.col.find_one({"id": uid}, {"encrypt_session": 1}) or {}
-        encrypt_enabled = bool(doc.get("encrypt_session", False))
-        encoded, _ = encode_for_mode(str(session), encrypt_enabled)
-        await self.col.update_one(
-            {"id": uid},
-            {
-                "$set": {
-                    "session": encoded,
-                    "encrypt_session": encrypt_enabled,
-                    "session_quarantined": False,
-                    "session_quarantine_reason": None,
-                    "session_updated_at": datetime.datetime.now(datetime.timezone.utc),
-                }
-            },
-            upsert=True,
-        )
+            doc["daily_usage"] = 0
+            doc["daily_usage_date"] = today
+        return doc
 
-    async def get_session(self, id):
-        uid = int(id)
-        doc = await self.col.find_one({"id": uid}, {"session": 1, "encrypt_session": 1})
-        if not doc:
+    async def check_limit(self, user_id: int) -> bool:
+        try:
+            if await self.check_premium(user_id):
+                return False
+            doc = await self._sync_utc_day(user_id)
+            used = int(doc.get("daily_usage", 0) or 0)
+            return used >= FREE_DAILY_LIMIT
+        except Exception:
+            return False
+
+    async def add_traffic(self, user_id: int, count: int = 1) -> None:
+        try:
+            uid = int(user_id)
+            inc = max(1, int(count))
+            await self._sync_utc_day(uid)
+            await self.col.update_one(
+                {"id": uid},
+                {
+                    "$inc": {"daily_usage": inc, "total_saves": inc},
+                    "$set": {"daily_usage_date": _today_utc_str(), "last_active_utc": _utcnow()},
+                },
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("add_traffic fallback: %s", exc)
+
+    async def reset_traffic(self, user_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"daily_usage": 0, "daily_usage_date": _today_utc_str()}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("reset_traffic fallback: %s", exc)
+
+    async def get_dump_chat(self, user_id: int) -> Any:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"dump_chat": 1})
+            return doc.get("dump_chat") if doc else None
+        except Exception:
             return None
-        session_str, mode = decode_stored_session(doc.get("session"))
-        if session_str and bool(doc.get("encrypt_session")) and mode == "plain" and vault_configured():
-            locked, _ = encode_for_mode(session_str, True)
-            await self.col.update_one({"id": uid}, {"$set": {"session": locked}})
-        return session_str
 
-    async def get_session_meta(self, id):
-        doc = await self.col.find_one(
-            {"id": int(id)},
-            {"session": 1, "encrypt_session": 1, "session_quarantined": 1, "session_quarantine_reason": 1},
-        ) or {}
-        stored = doc.get("session")
-        return {
-            "has_session": bool(stored),
-            "encrypt_session": bool(doc.get("encrypt_session", False)),
-            "quarantined": bool(doc.get("session_quarantined", False)),
-            "quarantine_reason": doc.get("session_quarantine_reason"),
-        }
+    async def set_dump_chat(self, user_id: int, chat_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"dump_chat": int(chat_id)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("set_dump_chat fallback: %s", exc)
 
-    async def set_session_encryption_mode(self, id, enable_vault: bool):
-        return await toggle_server_vault(self.col, int(id), bool(enable_vault))
+    async def clear_dump_chat(self, user_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"dump_chat": None}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("clear_dump_chat fallback: %s", exc)
 
-    async def quarantine_session(self, id, err: Exception):
-        return await maybe_quarantine_session(self.col, int(id), err)
+    async def get_caption(self, user_id: int) -> str | None:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"caption": 1})
+            return doc.get("caption") if doc else None
+        except Exception:
+            return None
 
-    async def unquarantine_session(self, id):
-        await self.col.update_one(
-            {"id": int(id)},
-            {"$set": {"session_quarantined": False, "session_quarantine_reason": None}},
-        )
+    async def set_caption(self, user_id: int, caption: str) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"caption": str(caption)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("set_caption fallback: %s", exc)
 
-    async def save_batch_checkpoint(self, id, chat_target, last_ok_msgid, failed_msgid=None):
-        await save_checkpoint(
-            self.col,
-            int(id),
-            chat_target=chat_target,
-            last_ok_msgid=last_ok_msgid,
-            failed_msgid=failed_msgid,
-        )
+    async def del_caption(self, user_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"caption": None}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("del_caption fallback: %s", exc)
 
-    async def get_batch_checkpoint(self, id):
-        doc = await self.col.find_one({"id": int(id)}, {"checkpoint": 1, "failed_msg_ids": 1}) or {}
-        return doc.get("checkpoint"), doc.get("failed_msg_ids") or []
+    async def get_thumbnail(self, user_id: int) -> str | None:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"thumbnail": 1})
+            return doc.get("thumbnail") if doc else None
+        except Exception:
+            return None
 
-    async def set_caption(self, id, caption):
-        await self.col.update_one({"id": int(id)}, {"$set": {"caption": caption}})
+    async def set_thumbnail(self, user_id: int, file_id: str) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"thumbnail": str(file_id)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("set_thumbnail fallback: %s", exc)
 
-    async def get_caption(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return user.get("caption", None) if user else None
+    async def del_thumbnail(self, user_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"thumbnail": None}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("del_thumbnail fallback: %s", exc)
 
-    async def del_caption(self, id):
-        await self.col.update_one({"id": int(id)}, {"$unset": {"caption": ""}})
+    async def get_delete_words(self, user_id: int) -> list[str]:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"delete_words": 1})
+            words = doc.get("delete_words") if doc else []
+            return [str(w) for w in (words or []) if w]
+        except Exception:
+            return []
 
-    async def set_thumbnail(self, id, thumbnail):
-        await self.col.update_one({"id": int(id)}, {"$set": {"thumbnail": thumbnail}})
+    async def set_delete_words(self, user_id: int, words: list[str]) -> None:
+        try:
+            clean = [str(w) for w in (words or []) if w]
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$addToSet": {"delete_words": {"$each": clean}}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("set_delete_words fallback: %s", exc)
 
-    async def get_thumbnail(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return user.get("thumbnail", None) if user else None
+    async def remove_delete_words(self, user_id: int, words: list[str]) -> None:
+        try:
+            clean = [str(w) for w in (words or []) if w]
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$pull": {"delete_words": {"$in": clean}}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("remove_delete_words fallback: %s", exc)
 
-    async def del_thumbnail(self, id):
-        await self.col.update_one({"id": int(id)}, {"$unset": {"thumbnail": ""}})
+    async def get_replace_words(self, user_id: int) -> dict[str, str]:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"replace_words": 1})
+            mapping = doc.get("replace_words") if doc else {}
+            return dict(mapping) if isinstance(mapping, dict) else {}
+        except Exception:
+            return {}
 
-    async def add_premium(self, id, expiry_date):
-        await self.col.update_one({"id": int(id)}, {
-            "$set": {
-                "is_premium": True,
-                "premium_expiry": expiry_date,
-                "daily_usage": 0,
-                "limit_reset_time": None,
+    async def set_replace_words(self, user_id: int, mapping: dict[str, str]) -> None:
+        try:
+            updates = {f"replace_words.{str(k)}": str(v) for k, v in (mapping or {}).items() if k}
+            if updates:
+                await self.col.update_one({"id": int(user_id)}, {"$set": updates}, upsert=True)
+        except Exception as exc:
+            logger.debug("set_replace_words fallback: %s", exc)
+
+    async def remove_replace_words(self, user_id: int, keys: list[str]) -> None:
+        try:
+            unsets = {f"replace_words.{str(k)}": "" for k in (keys or []) if k}
+            if unsets:
+                await self.col.update_one({"id": int(user_id)}, {"$unset": unsets}, upsert=True)
+        except Exception as exc:
+            logger.debug("remove_replace_words fallback: %s", exc)
+
+    async def get_session_meta(self, user_id: int) -> dict[str, Any]:
+        try:
+            doc = await self.col.find_one(
+                {"id": int(user_id)},
+                {
+                    "session": 1,
+                    "encrypt_session": 1,
+                    "session_quarantined": 1,
+                    "session_quarantine_reason": 1,
+                },
+            ) or {}
+            raw = doc.get("session")
+            return {
+                "has_session": bool(raw),
+                "encrypt_session": bool(doc.get("encrypt_session", False)),
+                "quarantined": bool(doc.get("session_quarantined", False)),
+                "quarantine_reason": doc.get("session_quarantine_reason") or "",
             }
-        })
-        logger.info(f"User {id} granted premium until {expiry_date}")
+        except Exception:
+            return {
+                "has_session": False,
+                "encrypt_session": False,
+                "quarantined": False,
+                "quarantine_reason": "",
+            }
 
-    async def remove_premium(self, id):
-        await self.col.update_one({"id": int(id)}, {"$set": {"is_premium": False, "premium_expiry": None}})
-        logger.info(f"User {id} removed from premium")
+    async def get_session(self, user_id: int) -> str | None:
+        try:
+            doc = await self.col.find_one({"id": int(user_id)}, {"session": 1})
+            raw = doc.get("session") if doc else None
+            decoded, status = decode_stored_session(raw)
+            if status in ("ok", "plain"):
+                return decoded
+            return None
+        except Exception:
+            return None
 
-    async def check_premium(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        if user and user.get("is_premium"):
-            return user.get("premium_expiry")
-        return None
-
-    async def get_premium_users(self):
-        return self.col.find({"is_premium": True})
-
-    async def ban_user(self, id):
-        await self.col.update_one({"id": int(id)}, {"$set": {"is_banned": True}})
-        logger.warning(f"User banned: {id}")
-
-    async def unban_user(self, id):
-        await self.col.update_one({"id": int(id)}, {"$set": {"is_banned": False}})
-        logger.info(f"User unbanned: {id}")
-
-    async def set_ban(self, id, banned: bool = True):
-        if banned:
-            await self.ban_user(id)
-        else:
-            await self.unban_user(id)
-
-    async def is_banned(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return bool(user and user.get("is_banned", False))
-
-    async def set_dump_chat(self, id, chat_id):
-        await self.col.update_one({"id": int(id)}, {"$set": {"dump_chat": int(chat_id)}})
-
-    async def get_dump_chat(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return user.get("dump_chat", None) if user else None
-
-    async def clear_dump_chat(self, id):
-        await self.col.update_one({"id": int(id)}, {"$unset": {"dump_chat": ""}})
-        logger.info(f"Cleared dump_chat for user: {id}")
-
-    async def set_delete_words(self, id, words):
-        await self.col.update_one({"id": int(id)}, {"$addToSet": {"delete_words": {"$each": words}}})
-
-    async def get_delete_words(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return user.get("delete_words", []) if user else []
-
-    async def remove_delete_words(self, id, words):
-        await self.col.update_one({"id": int(id)}, {"$pull": {"delete_words": {"$in": words}}})
-
-    async def set_replace_words(self, id, repl_dict):
-        user = await self.col.find_one({"id": int(id)})
-        current_repl = dict(user.get("replace_words", {})) if user else {}
-        current_repl.update(repl_dict)
-        await self.col.update_one({"id": int(id)}, {"$set": {"replace_words": current_repl}})
-
-    async def get_replace_words(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        return user.get("replace_words", {}) if user else {}
-
-    async def remove_replace_words(self, id, words):
-        user = await self.col.find_one({"id": int(id)})
-        current_repl = dict(user.get("replace_words", {})) if user else {}
-        for w in words:
-            current_repl.pop(w, None)
-        await self.col.update_one({"id": int(id)}, {"$set": {"replace_words": current_repl}})
-
-    async def check_limit(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        if not user:
-            return False
-        if user.get("is_premium"):
-            return False
-        now = datetime.datetime.now()
-        reset_time = user.get("limit_reset_time")
-        if reset_time is None or now >= reset_time:
+    async def set_session(
+        self,
+        user_id: int,
+        session_str: str | None,
+        *,
+        encrypt: bool | None = None,
+        explicit_clear: bool = False,
+    ) -> None:
+        try:
+            uid = int(user_id)
+            if session_str is None and not explicit_clear:
+                return
+            if session_str is None:
+                await self.col.update_one(
+                    {"id": uid},
+                    {"$set": {"session": None, "session_quarantined": False, "session_quarantine_reason": None}},
+                    upsert=True,
+                )
+                return
+            doc = await self.col.find_one({"id": uid}, {"encrypt_session": 1}) or {}
+            use_enc = bool(doc.get("encrypt_session", False)) if encrypt is None else bool(encrypt)
+            stored = encode_session_for_storage(session_str, encrypt=use_enc)
             await self.col.update_one(
-                {"id": int(id)},
-                {"$set": {"daily_usage": 0, "limit_reset_time": None}},
+                {"id": uid},
+                {
+                    "$set": {
+                        "session": stored,
+                        "encrypt_session": use_enc,
+                        "session_quarantined": False,
+                        "session_quarantine_reason": None,
+                    }
+                },
+                upsert=True,
             )
-            return False
-        return user.get("daily_usage", 0) >= 10
+        except Exception as exc:
+            logger.debug("set_session fallback: %s", exc)
 
-    async def add_traffic(self, id):
-        user = await self.col.find_one({"id": int(id)})
-        if not user or user.get("is_premium"):
-            return
-        now = datetime.datetime.now()
-        reset_time = user.get("limit_reset_time")
-        if reset_time is None:
+    async def quarantine_session(self, user_id: int, reason: Any) -> None:
+        try:
             await self.col.update_one(
-                {"id": int(id)},
-                {"$set": {"daily_usage": 1, "limit_reset_time": now + datetime.timedelta(hours=24)}},
+                {"id": int(user_id)},
+                {
+                    "$set": {
+                        "session_quarantined": True,
+                        "session_quarantine_reason": str(reason or "auth_error")[:200],
+                    }
+                },
+                upsert=True,
             )
-        else:
-            await self.col.update_one({"id": int(id)}, {"$inc": {"daily_usage": 1}})
+        except Exception as exc:
+            logger.debug("quarantine_session fallback: %s", exc)
 
-    async def reset_traffic(self, id):
-        await self.col.update_one(
-            {"id": int(id)},
-            {"$set": {"daily_usage": 0, "limit_reset_time": None}},
-        )
-        logger.info(f"Daily usage reset for user: {id}")
+    async def unquarantine_session(self, user_id: int) -> None:
+        try:
+            await self.col.update_one(
+                {"id": int(user_id)},
+                {"$set": {"session_quarantined": False, "session_quarantine_reason": None}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("unquarantine_session fallback: %s", exc)
 
-    async def get_users_export_rows(self, limit: int = 500):
-        cursor = self.col.find(
-            {},
-            {
-                "_id": 0, "id": 1, "name": 1, "is_premium": 1, "premium_expiry": 1,
-                "daily_usage": 1, "is_banned": 1, "dump_chat": 1, "session": 1,
-                "encrypt_session": 1, "session_quarantined": 1,
-            },
-        ).limit(int(limit))
-        rows = []
-        async for doc in cursor:
-            rows.append({
-                "id": doc.get("id"),
-                "name": doc.get("name", ""),
-                "is_premium": bool(doc.get("is_premium")),
-                "premium_expiry": str(doc.get("premium_expiry") or ""),
-                "daily_usage": int(doc.get("daily_usage", 0)),
-                "is_banned": bool(doc.get("is_banned")),
-                "dump_chat": doc.get("dump_chat"),
-                "has_session": bool(doc.get("session")),
-                "encrypt_session": bool(doc.get("encrypt_session")),
-                "session_quarantined": bool(doc.get("session_quarantined")),
-            })
+    async def save_batch_checkpoint(
+        self,
+        user_id: int,
+        chat_target: Any,
+        last_ok_msgid: int,
+        *,
+        failed_msgid: int | None = None,
+    ) -> None:
+        try:
+            uid = int(user_id)
+            update: dict[str, Any] = {
+                "$set": {
+                    "batch_checkpoint": {
+                        "chat": str(chat_target),
+                        "last_ok_msgid": int(last_ok_msgid),
+                        "updated_at_utc": _utcnow().isoformat(),
+                    }
+                }
+            }
+            if failed_msgid is not None:
+                update["$addToSet"] = {"batch_failed_ids": int(failed_msgid)}
+            await self.col.update_one({"id": uid}, update, upsert=True)
+        except Exception as exc:
+            logger.debug("save_batch_checkpoint fallback: %s", exc)
+
+    async def get_batch_checkpoint(self, user_id: int) -> tuple[Any, list[int]]:
+        try:
+            doc = await self.col.find_one(
+                {"id": int(user_id)},
+                {"batch_checkpoint": 1, "batch_failed_ids": 1},
+            ) or {}
+            failed = [int(x) for x in (doc.get("batch_failed_ids") or [])]
+            return doc.get("batch_checkpoint"), failed
+        except Exception:
+            return None, []
+
+    async def get_users_export_rows(self, limit: int = 5000) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        try:
+            cursor = self.col.find(
+                {},
+                {
+                    "_id": 0,
+                    "id": 1,
+                    "name": 1,
+                    "is_premium": 1,
+                    "premium_expiry": 1,
+                    "daily_usage": 1,
+                    "is_banned": 1,
+                    "dump_chat": 1,
+                    "session": 1,
+                    "encrypt_session": 1,
+                    "session_quarantined": 1,
+                },
+            ).limit(max(1, int(limit)))
+            async for doc in cursor:
+                rows.append({
+                    "id": doc.get("id"),
+                    "name": doc.get("name", ""),
+                    "is_premium": bool(doc.get("is_premium", False)),
+                    "premium_expiry": str(doc.get("premium_expiry") or ""),
+                    "daily_usage": int(doc.get("daily_usage", 0) or 0),
+                    "is_banned": bool(doc.get("is_banned", False)),
+                    "dump_chat": doc.get("dump_chat") or "",
+                    "has_session": bool(doc.get("session")),
+                    "encrypt_session": bool(doc.get("encrypt_session", False)),
+                    "session_quarantined": bool(doc.get("session_quarantined", False)),
+                })
+        except Exception as exc:
+            logger.debug("get_users_export_rows fallback: %s", exc)
         return rows
 
 
+DB_URI = os.environ.get("DB_URI") or os.environ.get("MONGO_URI") or "mongodb://localhost:27017"
+DB_NAME = os.environ.get("DB_NAME", "cantarella_bot")
 db = Database(DB_URI, DB_NAME)
