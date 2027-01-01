@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: cantarella-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: LOG_LEVEL
+        value: INFO
+      - key: MAX_BATCH_RANGE
+        value: "50"
+      - key: MAX_CONCURRENT
+        value: "1"
+      - key: FREE_DAILY_LIMIT
+        value: "10"
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: ADMINS
+        sync: false
+      - key: DB_URI
+        sync: false
+      - key: DB_NAME
+        value: cantarella_bot
+      - key: SESSION_ENC_KEY
+        sync: false

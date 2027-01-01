@@ -1,35 +1,97 @@
-"""
-========================================================
-Modified & maintained by: Dhanpal Sharma
-GitHub: https://github.com/LastPerson07
-Purpose: Keep-alive HTTP server for Render / Heroku
-========================================================
-"""
+from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
-from flask import Flask, Response
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-app = Flask(__name__)
+logger = logging.getLogger("cantarella.keep_alive")
 
-
-@app.route("/", methods=["GET", "HEAD"])
-@app.route("/healthz", methods=["GET", "HEAD"])
-def health():
-    return Response("OK", status=200)
+_SERVER_LOCK = threading.Lock()
+_SERVER: ThreadingHTTPServer | None = None
+_THREAD: threading.Thread | None = None
 
 
-def _run():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(
-        host="0.0.0.0",
-        port=port,
-        debug=False,
-        use_reloader=False
-    )
+def _bind_port() -> int:
+    raw = (os.environ.get("PORT") or "10000").strip()
+    try:
+        port = int(raw)
+        return port if 1 <= port <= 65535 else 10000
+    except Exception:
+        return 10000
 
 
-def keep_alive():
-    t = threading.Thread(target=_run)
-    t.daemon = True
-    t.start()
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        path = (self.path or "/").split("?", 1)[0]
+        if path in ("/", "/health", "/healthz"):
+            body = json.dumps({"status": "ok", "service": "cantarella"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+            return
+
+        body = b'{"error":"not_found"}'
+        self.send_response(404)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def do_HEAD(self) -> None:
+        path = (self.path or "/").split("?", 1)[0]
+        code = 200 if path in ("/", "/health", "/healthz") else 404
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def start_keep_alive() -> ThreadingHTTPServer | None:
+    global _SERVER, _THREAD
+    with _SERVER_LOCK:
+        if _SERVER is not None and _THREAD is not None and _THREAD.is_alive():
+            return _SERVER
+        port = _bind_port()
+        try:
+            server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+            server.daemon_threads = True
+        except Exception as exc:
+            logger.warning("Keep-alive bind failed on 0.0.0.0:%s: %s", port, exc)
+            return None
+
+        thread = threading.Thread(
+            target=server.serve_forever,
+            name="render-keep-alive",
+            daemon=True,
+        )
+        thread.start()
+        _SERVER = server
+        _THREAD = thread
+        logger.info("Keep-alive listening on 0.0.0.0:%s", port)
+        return server
+
+
+def stop_keep_alive() -> None:
+    global _SERVER, _THREAD
+    with _SERVER_LOCK:
+        server = _SERVER
+        _SERVER = None
+        _THREAD = None
+    if server is not None:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
